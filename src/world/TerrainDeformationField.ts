@@ -101,7 +101,7 @@ export const SURFACE_DEFORM_PROFILES: Record<SurfaceType, SurfaceDeformProfile> 
     radiusScale: 1.48,
     staticMaxDepth: 0.058,
     staticRate: 0.032,
-    recoveryRate: 0.0, // persistent mud ruts
+    recoveryRate: 0.0, // essentially permanent mud ruts over a driving session
     darkenStrength: 0.46,
     wetSheen: 0.85,
   },
@@ -115,7 +115,7 @@ export const SURFACE_DEFORM_PROFILES: Record<SurfaceType, SurfaceDeformProfile> 
     radiusScale: 1.28,
     staticMaxDepth: 0.014,
     staticRate: 0.008,
-    recoveryRate: 0.0, // persistent soft dirt ruts
+    recoveryRate: 0.00025, // very slow settling on soft dirt
     darkenStrength: 0.34,
     wetSheen: 0.32,
   },
@@ -129,7 +129,7 @@ export const SURFACE_DEFORM_PROFILES: Record<SurfaceType, SurfaceDeformProfile> 
     radiusScale: 1.22,
     staticMaxDepth: 0.003,
     staticRate: 0.002,
-    recoveryRate: 0.0005, // very slow settling
+    recoveryRate: 0.004, // gradual redistribution of loose gravel
     darkenStrength: 0.20,
     wetSheen: 0.08,
   },
@@ -143,7 +143,7 @@ export const SURFACE_DEFORM_PROFILES: Record<SurfaceType, SurfaceDeformProfile> 
     radiusScale: 1.24,
     staticMaxDepth: 0.005,
     staticRate: 0.004,
-    recoveryRate: 0.0008, // grass slowly springs slightly back over long time
+    recoveryRate: 0.008, // gradual spring-back on flattened grass
     darkenStrength: 0.28,
     wetSheen: 0.10,
   },
@@ -216,6 +216,8 @@ export interface DeformChunkData {
   surfaceId: Uint8Array;
   /** Tracks whether chunk has any non-zero deformation yet */
   hasDeformation: boolean;
+  /** True when at least one vertex in this chunk belongs to a recoverable surface (grass/gravel/dirt) */
+  hasRecoverable: boolean;
   /** Dirty vertex rect awaiting GPU buffer upload */
   dirty: boolean;
   dirtyRect: DirtyRect;
@@ -223,8 +225,16 @@ export interface DeformChunkData {
   version: number;
   /** Last elapsed time this chunk was touched (for LRU render cache if needed) */
   lastTouchedTime: number;
+  /** Last elapsed time recovery ran on this chunk (ensures accurate dt regardless of round-robin cadence) */
+  lastRecoveryTime: number;
   /** Last known maximum rut depth in this chunk (for stats/diagnostics) */
   maxDepthSample: number;
+}
+
+export interface SoilSample {
+  heightOffset: number;
+  rutDepth: number;
+  compaction: number;
 }
 
 export interface WheelStampInput {
@@ -259,6 +269,9 @@ export class TerrainDeformationField {
   public readonly chunksPerSide = DEFORM_CHUNKS_PER_SIDE;
 
   private chunks = new Map<number, DeformChunkData>();
+  private recoverableKeys: number[] = [];
+  private recoveryCursor = 0;
+  private recoveryAccum = 0;
   private wetness = 0;
   private elapsedSec = 0;
 
@@ -402,16 +415,22 @@ export class TerrainDeformationField {
       compaction,
       surfaceId,
       hasDeformation: old.hasDeformation,
+      hasRecoverable: old.hasRecoverable,
       dirty: true,
       dirtyRect: { minIx: 0, maxIx: newCells, minIz: 0, maxIz: newCells },
       version: old.version + 1,
       lastTouchedTime: old.lastTouchedTime,
+      lastRecoveryTime: old.lastRecoveryTime,
       maxDepthSample: old.maxDepthSample,
     };
   }
 
   clear(): void {
     this.chunks.clear();
+    this.recoverableKeys = [];
+    this.recoveryCursor = 0;
+    this.recoveryAccum = 0;
+    this.elapsedSec = 0;
     this.qHead = 0;
     this.qTail = 0;
     this.qCount = 0;
@@ -525,10 +544,144 @@ export class TerrainDeformationField {
     this.lastStampsProcessed = processed;
     this.totalStampsApplied += processed;
     this.lastDeformAmount = peakDeform;
+
+    // Budgeted surface-specific recovery (max 1 active recoverable chunk every 0.25 s)
+    this.recoveryAccum += frameDt;
+    if (this.recoveryAccum >= 0.25) {
+      this.recoveryAccum = 0;
+      this.stepRecoveryRoundRobin();
+    }
+
     if (typeof performance !== 'undefined') {
       this.lastFlushMs = performance.now() - t0;
     }
     return processed;
+  }
+
+  /**
+   * Advances surface-specific recovery for ONE active recoverable chunk per invocation.
+   * Pure mud chunks are skipped completely.
+   */
+  public stepRecoveryRoundRobin(): number {
+    const n = this.recoverableKeys.length;
+    if (n === 0) return 0;
+
+    if (this.recoveryCursor >= n) this.recoveryCursor = 0;
+    const key = this.recoverableKeys[this.recoveryCursor];
+    const chunk = this.chunks.get(key);
+    if (!chunk || !chunk.hasDeformation || !chunk.hasRecoverable) {
+      this.recoverableKeys.splice(this.recoveryCursor, 1);
+      return 0;
+    }
+
+    const dt = Math.max(0, Math.min(10, this.elapsedSec - chunk.lastRecoveryTime));
+    chunk.lastRecoveryTime = this.elapsedSec;
+    this.recoveryCursor = (this.recoveryCursor + 1) % n;
+    if (dt < 0.05) return 0;
+
+    return this.applyRecoveryToChunk(chunk, dt);
+  }
+
+  /**
+   * Directly advances recovery across all active recoverable chunks by `dt` seconds
+   * (deterministic helper useful for long-duration simulation tests).
+   */
+  public advanceRecoveryAll(dt: number): number {
+    if (dt <= 0) return 0;
+    this.elapsedSec += dt;
+    let totalChanged = 0;
+    for (const chunk of this.chunks.values()) {
+      if (!chunk.hasDeformation || !chunk.hasRecoverable) continue;
+      chunk.lastRecoveryTime = this.elapsedSec;
+      totalChanged += this.applyRecoveryToChunk(chunk, dt);
+    }
+    return totalChanged;
+  }
+
+  private applyRecoveryToChunk(chunk: DeformChunkData, dt: number): number {
+    const stride = chunk.stride;
+    const cells = chunk.cells;
+    const hArr = chunk.heightOffset;
+    const dArr = chunk.rutDepth;
+    const cArr = chunk.compaction;
+    const sArr = chunk.surfaceId;
+
+    let minIx = cells + 1;
+    let maxIx = -1;
+    let minIz = cells + 1;
+    let maxIz = -1;
+    let stillRecoverable = false;
+    let newMaxDepth = 0;
+    let changed = 0;
+
+    for (let iz = 0; iz <= cells; iz++) {
+      const rowOff = iz * stride;
+      for (let ix = 0; ix <= cells; ix++) {
+        const idx = rowOff + ix;
+        const sid = sArr[idx];
+        const depth = dArr[idx];
+        if (sid === 0) {
+          if (depth > newMaxDepth) newMaxDepth = depth;
+          continue;
+        }
+
+        const h = hArr[idx];
+        const comp = cArr[idx];
+        if (Math.abs(h) < 1e-4 && depth < 1e-4 && comp < 1e-3) {
+          if (depth > newMaxDepth) newMaxDepth = depth;
+          continue;
+        }
+
+        const surf = ID_TO_SURFACE[sid];
+        const rate = surf ? SURFACE_DEFORM_PROFILES[surf].recoveryRate : 0;
+        if (rate <= 0) {
+          if (depth > newMaxDepth) newMaxDepth = depth;
+          continue;
+        }
+
+        const decay = Math.exp(-rate * dt);
+        const nextH = h * decay;
+        const nextD = depth * decay;
+        const nextC = comp * Math.exp(-rate * 0.7 * dt);
+
+        if (Math.abs(nextH - h) > 1e-5 || Math.abs(nextD - depth) > 1e-5 || Math.abs(nextC - comp) > 5e-4) {
+          hArr[idx] = Math.abs(nextH) < 5e-5 ? 0 : nextH;
+          dArr[idx] = nextD < 5e-5 ? 0 : nextD;
+          cArr[idx] = nextC < 1e-3 ? 0 : nextC;
+          if (ix < minIx) minIx = ix;
+          if (ix > maxIx) maxIx = ix;
+          if (iz < minIz) minIz = iz;
+          if (iz > maxIz) maxIz = iz;
+          changed++;
+        }
+        if (dArr[idx] > newMaxDepth) newMaxDepth = dArr[idx];
+        if (Math.abs(hArr[idx]) > 5e-5 || dArr[idx] > 5e-5 || cArr[idx] > 1e-3) {
+          stillRecoverable = true;
+        }
+      }
+    }
+
+    chunk.maxDepthSample = newMaxDepth;
+    if (!stillRecoverable) {
+      chunk.hasRecoverable = false;
+    }
+
+    if (changed > 0) {
+      chunk.version++;
+      if (!chunk.dirty) {
+        chunk.dirty = true;
+        chunk.dirtyRect.minIx = minIx;
+        chunk.dirtyRect.maxIx = maxIx;
+        chunk.dirtyRect.minIz = minIz;
+        chunk.dirtyRect.maxIz = maxIz;
+      } else {
+        if (minIx < chunk.dirtyRect.minIx) chunk.dirtyRect.minIx = minIx;
+        if (maxIx > chunk.dirtyRect.maxIx) chunk.dirtyRect.maxIx = maxIx;
+        if (minIz < chunk.dirtyRect.minIz) chunk.dirtyRect.minIz = minIz;
+        if (maxIz > chunk.dirtyRect.maxIz) chunk.dirtyRect.maxIz = maxIz;
+      }
+    }
+    return changed;
   }
 
   /**
@@ -685,6 +838,10 @@ export class TerrainDeformationField {
 
         if (modified) {
           chunk.hasDeformation = true;
+          if (profile.recoveryRate > 0 && !chunk.hasRecoverable) {
+            chunk.hasRecoverable = true;
+            this.recoverableKeys.push(chunk.key);
+          }
           chunk.version++;
           if (!chunk.dirty) {
             chunk.dirty = true;
@@ -727,10 +884,12 @@ export class TerrainDeformationField {
       compaction: new Float32Array(count),
       surfaceId: new Uint8Array(count),
       hasDeformation: false,
+      hasRecoverable: false,
       dirty: false,
       dirtyRect: { minIx: 0, maxIx: cells, minIz: 0, maxIz: cells },
       version: 0,
       lastTouchedTime: this.elapsedSec,
+      lastRecoveryTime: this.elapsedSec,
       maxDepthSample: 0,
     };
 
@@ -804,6 +963,62 @@ export class TerrainDeformationField {
     const a = d[row0 + ix0] + (d[row0 + ix0 + 1] - d[row0 + ix0]) * tx;
     const b = d[row1 + ix0] + (d[row1 + ix0 + 1] - d[row1 + ix0]) * tx;
     return a + (b - a) * tz;
+  }
+
+  /**
+   * Single-pass bilinear soil query returning height offset, pure rut depth, and compaction
+   * with zero allocations for tight 120 Hz tire-soil coupling.
+   */
+  getSoilSampleAt(wx: number, wz: number, out: SoilSample): SoilSample {
+    const cx = Math.floor((wx + this.halfWorld) / this.chunkSize);
+    const cz = Math.floor((wz + this.halfWorld) / this.chunkSize);
+    if (cx < 0 || cz < 0 || cx >= this.chunksPerSide || cz >= this.chunksPerSide) {
+      out.heightOffset = 0;
+      out.rutDepth = 0;
+      out.compaction = 0;
+      return out;
+    }
+    const chunk = this.chunks.get(cz * this.chunksPerSide + cx);
+    if (!chunk || !chunk.hasDeformation) {
+      out.heightOffset = 0;
+      out.rutDepth = 0;
+      out.compaction = 0;
+      return out;
+    }
+
+    const cells = chunk.cells;
+    const stride = chunk.stride;
+    const cellSize = this.chunkSize / cells;
+    const lx = Math.max(0, Math.min(cells, (wx - chunk.worldMinX) / cellSize));
+    const lz = Math.max(0, Math.min(cells, (wz - chunk.worldMinZ) / cellSize));
+    const ix0 = Math.min(cells - 1, Math.floor(lx));
+    const iz0 = Math.min(cells - 1, Math.floor(lz));
+    const tx = lx - ix0;
+    const tz = lz - iz0;
+
+    const r0 = iz0 * stride;
+    const r1 = r0 + stride;
+    const i00 = r0 + ix0;
+    const i10 = i00 + 1;
+    const i01 = r1 + ix0;
+    const i11 = i01 + 1;
+
+    const h = chunk.heightOffset;
+    const d = chunk.rutDepth;
+    const c = chunk.compaction;
+
+    const h0 = h[i00] + (h[i10] - h[i00]) * tx;
+    const h1 = h[i01] + (h[i11] - h[i01]) * tx;
+    out.heightOffset = h0 + (h1 - h0) * tz;
+
+    const d0 = d[i00] + (d[i10] - d[i00]) * tx;
+    const d1 = d[i01] + (d[i11] - d[i01]) * tx;
+    out.rutDepth = d0 + (d1 - d0) * tz;
+
+    const c0 = c[i00] + (c[i10] - c[i00]) * tx;
+    const c1 = c[i01] + (c[i11] - c[i01]) * tx;
+    out.compaction = c0 + (c1 - c0) * tz;
+    return out;
   }
 
   /**

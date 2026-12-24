@@ -7,6 +7,7 @@ import {
   type DeformationQuality,
 } from './TerrainDeformationField';
 import { TerrainDeformationRenderer } from './TerrainDeformationRenderer';
+import { TerrainCollisionManager } from './TerrainCollisionManager';
 import { VegetationManager } from './VegetationManager';
 import { WaterSystem } from './WaterSystem';
 import { ENVIRONMENTS } from './EnvironmentManager';
@@ -24,6 +25,7 @@ export class WorldManager {
   public currentEnv: EnvironmentId = 'wilderness';
   public readonly deformation: TerrainDeformationField;
   public readonly deformationRenderer: TerrainDeformationRenderer;
+  public readonly terrainCollision: TerrainCollisionManager;
   private builtTerrain: BuiltTerrain | null = null;
   private vegetation = new VegetationManager();
   private water: WaterSystem;
@@ -39,6 +41,7 @@ export class WorldManager {
     this.water = new WaterSystem(WORLD_CONFIG.worldSize, WORLD_CONFIG.waterLevelWilderness);
     this.deformation = new TerrainDeformationField(deformQuality);
     this.deformationRenderer = new TerrainDeformationRenderer(this.deformation);
+    this.terrainCollision = new TerrainCollisionManager(this.physics, this.deformation);
   }
 
   loadEnvironment(
@@ -61,17 +64,19 @@ export class WorldManager {
     // Update base atmosphere fog defaults (dynamic lighting is driven by AtmosphereSystem each frame)
     this.sceneManager.setAtmosphere(info.bgHex, info.fogHex, info.fogDensity);
 
-    // Build terrain mesh + exact matching Rapier trimesh collider
+    // Build terrain mesh + exact matching Rapier trimesh (raycast layer)
+    // and localized 24x24 m chunk heightfields (chassis collision layer)
     const segs = WORLD_CONFIG.heightFieldSegments;
     this.builtTerrain = TerrainChunk.build(this.generator, segs, maxAnisotropy);
     this.sceneManager.worldGroup.add(this.builtTerrain.mesh);
     this.sceneManager.worldGroup.add(this.builtTerrain.skirtMesh);
-    this.physics.addTerrainTrimesh(this.builtTerrain.vertices, this.builtTerrain.indices);
+    this.physics.addTerrainTrimesh(this.builtTerrain.vertices, this.builtTerrain.indices, true);
 
     // Attach dynamic terrain deformation renderer to the base terrain mesh
     this.deformation.clear();
     this.deformationRenderer.attachBaseTerrain(this.builtTerrain, segs);
     this.sceneManager.worldGroup.add(this.deformationRenderer.group);
+    this.terrainCollision.buildAll((x, z) => this.generator.getHeightAt(x, z));
 
     // Water system
     this.water.setLevel(this.generator.waterLevel, info.hasWater);
@@ -189,6 +194,7 @@ export class WorldManager {
   updateDeformation(frameDt: number, cameraPos?: THREE.Vector3): void {
     this.deformation.flushQueue(frameDt);
     this.deformationRenderer.sync(cameraPos);
+    this.terrainCollision.update(frameDt, 1);
   }
 
   update(elapsedSec: number): void {
@@ -196,6 +202,7 @@ export class WorldManager {
   }
 
   unload(): void {
+    this.terrainCollision.clear();
     this.physics.clearWorldColliders();
     this.vegetation.clear();
     this.sceneManager.worldGroup.remove(this.vegetation.group);

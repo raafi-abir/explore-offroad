@@ -37,6 +37,8 @@ export interface VehicleTelemetry {
   headlightsOn: boolean;
   isRolled: boolean;
   mudLevel: number; // 0..1 visual mud buildup
+  underbodyContact: boolean;
+  underbodyDragN: number;
   wheels: WheelTelemetry[];
 }
 
@@ -64,6 +66,9 @@ export interface PerfStats {
   activeParticles: number;
   deformChunks: number;
   deformMs: number;
+  deformCollChunks: number;
+  deformCollMs: number;
+  deformCollRebuilds: number;
   resolution: string;
 }
 
@@ -130,6 +135,8 @@ export function createInitialGameState(): GameState {
       headlightsOn: false,
       isRolled: false,
       mudLevel: 0,
+      underbodyContact: false,
+      underbodyDragN: 0,
       wheels: [],
     },
     mission: {
@@ -153,6 +160,9 @@ export function createInitialGameState(): GameState {
       activeParticles: 0,
       deformChunks: 0,
       deformMs: 0,
+      deformCollChunks: 0,
+      deformCollMs: 0,
+      deformCollRebuilds: 0,
       resolution: '1280×720',
     },
     fps: 60,

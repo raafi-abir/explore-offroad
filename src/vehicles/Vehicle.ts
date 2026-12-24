@@ -6,8 +6,8 @@ import type { VehicleConfig } from './VehicleConfig';
 import { VehicleFactory, type VehicleVisualRig } from './VehicleFactory';
 import type { PhysicsWorld, RayHitResult } from '../physics/PhysicsWorld';
 import type { SurfaceManager } from '../physics/SurfaceManager';
-import type { TerrainDeformationField } from '../world/TerrainDeformationField';
-import { PHYSICS_DEFAULTS } from '../physics/PhysicsConfig';
+import type { TerrainDeformationField, SoilSample } from '../world/TerrainDeformationField';
+import { makeInteractionGroups, PHYSICS_DEFAULTS, PHYSICS_LAYERS } from '../physics/PhysicsConfig';
 import type { TransmissionMode, VehicleCustomization } from '../config/GameConfig';
 import type { WheelTelemetry } from '../core/GameState';
 
@@ -48,6 +48,15 @@ const _rayHit: RayHitResult = {
   normalZ: 0,
 };
 const _deformSlope = { nx: 0, nz: 0 };
+const _soilSample: SoilSample = { heightOffset: 0, rutDepth: 0, compaction: 0 };
+const _probeWorld = new THREE.Vector3();
+
+interface UnderbodyProbe {
+  x: number;
+  y: number;
+  z: number;
+  areaScale: number;
+}
 
 /**
  * Full rigid-body off-road vehicle simulation powered by Rapier 3D.
@@ -83,6 +92,12 @@ export class Vehicle {
 
   public onGearShift?: (from: number, to: number) => void;
   public onRolloverChanged?: (rolled: boolean) => void;
+
+  // Underbody skidplate / bellypan / differential contact state (updated every 120 Hz step)
+  public underbodyContact = false;
+  public underbodyPenetration = 0;
+  public underbodyDragN = 0;
+  private readonly underbodyProbes: UnderbodyProbe[];
 
   constructor(
     public readonly config: VehicleConfig,
@@ -122,7 +137,13 @@ export class Vehicle {
         { x: 0, y: 0, z: 0, w: 1 },
       )
       .setFriction(PHYSICS_DEFAULTS.vehicleFriction)
-      .setRestitution(PHYSICS_DEFAULTS.vehicleRestitution);
+      .setRestitution(PHYSICS_DEFAULTS.vehicleRestitution)
+      .setCollisionGroups(
+        makeInteractionGroups(
+          PHYSICS_LAYERS.VEHICLE,
+          PHYSICS_LAYERS.PROPS | PHYSICS_LAYERS.TERRAIN_COLLISION,
+        ),
+      );
     this.collider = physics.world.createCollider(colDesc, this.body);
 
     this.wheels = config.wheels.map((wc) => new Wheel(wc));
@@ -130,6 +151,39 @@ export class Vehicle {
     this.drivetrain = new Drivetrain(config);
     this.visual = VehicleFactory.build(config, true, customization);
     this.basePaintColor.copy(this.visual.paintMat.color);
+
+    // Precompute 5 zero-GC underbody contact probes anchored at real vehicle groundClearance
+    // (front skidplate, left/right mid belly, center bellypan, rear differential housing)
+    let avgMountY = 0;
+    let avgRestLen = 0;
+    let avgRadius = 0;
+    let totalStiff = 0;
+    let frontZ = 0;
+    let rearZ = 0;
+    for (const wc of config.wheels) {
+      avgMountY += wc.localY;
+      avgRestLen += wc.restLength;
+      avgRadius += wc.radius;
+      totalStiff += wc.springStiffness;
+      if (wc.localZ < frontZ) frontZ = wc.localZ;
+      if (wc.localZ > rearZ) rearZ = wc.localZ;
+    }
+    const nWheels = Math.max(1, config.wheels.length);
+    avgMountY /= nWheels;
+    avgRestLen /= nWheels;
+    avgRadius /= nWheels;
+    const staticComp = (config.massKg * 9.81) / Math.max(1, totalStiff);
+    const staticSpringLen = Math.max(0.05, avgRestLen - staticComp);
+    const localRestGroundY = avgMountY - staticSpringLen - avgRadius;
+    const probeLocalY = localRestGroundY + config.appearance.groundClearance;
+    const bellyHalfW = he.x * 0.42;
+    this.underbodyProbes = [
+      { x: 0, y: probeLocalY + 0.03, z: frontZ * 0.85, areaScale: 1.0 },
+      { x: -bellyHalfW, y: probeLocalY, z: (frontZ + rearZ) * 0.25, areaScale: 0.7 },
+      { x: bellyHalfW, y: probeLocalY, z: (frontZ + rearZ) * 0.25, areaScale: 0.7 },
+      { x: 0, y: probeLocalY, z: 0, areaScale: 1.2 },
+      { x: 0, y: probeLocalY - 0.01, z: rearZ * 0.85, areaScale: 0.9 },
+    ];
 
     this.prevPos.set(spawnX, spawnY, spawnZ);
     this.prevQuat.copy(initQ);
@@ -161,6 +215,9 @@ export class Vehicle {
     for (const w of this.wheels) w.reset();
     this.isRolled = false;
     this.rolledTimer = 0;
+    this.underbodyContact = false;
+    this.underbodyPenetration = 0;
+    this.underbodyDragN = 0;
   }
 
   recover(terrainHeightFn?: (x: number, z: number) => number): void {
@@ -267,9 +324,12 @@ export class Vehicle {
       }
     }
 
-    // Reset accumulated forces for this step
+    // Reset accumulated forces & underbody state for this step
     this.body.resetForces(false);
     this.body.resetTorques(false);
+    this.underbodyContact = false;
+    this.underbodyPenetration = 0;
+    this.underbodyDragN = 0;
 
     // Compute engine/transmission wheel torques
     for (let i = 0; i < this.wheels.length; i++) {
@@ -290,7 +350,19 @@ export class Vehicle {
     // Phase 1: Raycast & update spring-damper compression for every wheel
     _rayDir.copy(_chassisUp).negate();
     const waterLevel = this.surfaces.getWaterLevel();
+    const wetness = this.surfaces.getWetness();
     const com = this.body.worldCom();
+
+    // Base-terrain wheel datum accumulators (for zero-raycast underbody plane projection)
+    let baseHitCount = 0;
+    let sumBaseX = 0;
+    let sumBaseY = 0;
+    let sumBaseZ = 0;
+    let sumBaseNx = 0;
+    let sumBaseNy = 0;
+    let sumBaseNz = 0;
+    let deformableGroundedCount = 0;
+    let primaryMudWeight = 0;
 
     for (let i = 0; i < this.wheels.length; i++) {
       const wheel = this.wheels[i];
@@ -328,8 +400,21 @@ export class Vehicle {
       let hitNx = _rayHit.normalX;
       let hitNy = _rayHit.normalY;
       let hitNz = _rayHit.normalZ;
+      let rutDepth = 0;
+      let compaction = 0;
       if (validHit && this.terrainDeformation && _rayHit.colliderTag === 'terrain') {
-        const deformOffset = this.terrainDeformation.getHeightOffsetAt(_rayHit.pointX, _rayHit.pointZ);
+        baseHitCount++;
+        sumBaseX += _rayHit.pointX;
+        sumBaseY += _rayHit.pointY;
+        sumBaseZ += _rayHit.pointZ;
+        sumBaseNx += _rayHit.normalX;
+        sumBaseNy += _rayHit.normalY;
+        sumBaseNz += _rayHit.normalZ;
+
+        this.terrainDeformation.getSoilSampleAt(_rayHit.pointX, _rayHit.pointZ, _soilSample);
+        const deformOffset = _soilSample.heightOffset;
+        rutDepth = _soilSample.rutDepth;
+        compaction = _soilSample.compaction;
         if (deformOffset !== 0) {
           const rayVert = Math.max(0.5, -_rayDir.y);
           hitDist = Math.max(0.01, Math.min(maxRayDist + 0.35, hitDist - deformOffset / rayVert));
@@ -348,6 +433,8 @@ export class Vehicle {
 
       const suspRes = wheel.suspension.update(validHit, hitDist, wc.radius, dt);
       wheel.suspensionCompressionRatio = suspRes.compressionRatio;
+      wheel.rutDepth = rutDepth;
+      wheel.compaction = compaction;
 
       // Wheel hub world center along suspension strut
       wheel.worldCenter.x = _rayOrigin.x + _rayDir.x * suspRes.springLength;
@@ -377,6 +464,17 @@ export class Vehicle {
           _rayHit.pointZ,
           _rayHit.colliderTag,
         );
+        if (
+          wheel.surface.type === 'mud' ||
+          wheel.surface.type === 'dirt' ||
+          wheel.surface.type === 'gravel' ||
+          wheel.surface.type === 'grass'
+        ) {
+          deformableGroundedCount++;
+          if (wheel.surface.type === 'mud') primaryMudWeight += 1;
+          else if (wheel.surface.type === 'dirt') primaryMudWeight += 0.55;
+          else primaryMudWeight += 0.25;
+        }
       }
     }
 
@@ -528,7 +626,7 @@ export class Vehicle {
         wheel.staticDeflection *= Math.max(0, 1 - 24 * dt);
       }
 
-      // Compute combined-slip Pacejka tire forces
+      // Compute combined-slip Pacejka tire forces coupled with soil rut depth, compaction & wetness
       wheel.tireModel.computeForces(
         normalForce,
         vLong,
@@ -541,6 +639,9 @@ export class Vehicle {
         wheel.forces,
         holdStatic,
         wheel.staticDeflection,
+        wheel.rutDepth,
+        wheel.compaction,
+        wetness,
       );
 
       // Shallow-water and deep-mud viscous drag on submerged wheels
@@ -590,6 +691,66 @@ export class Vehicle {
           wheel.surface.type,
           dt,
         );
+      }
+    }
+
+    // Phase 3b: Underbody skidplate / bellypan / differential contact against deformed soil & center berms
+    if (this.terrainDeformation && baseHitCount >= 2 && deformableGroundedCount > 0) {
+      const avgX = sumBaseX / baseHitCount;
+      const avgY = sumBaseY / baseHitCount;
+      const avgZ = sumBaseZ / baseHitCount;
+      const nLen = Math.hypot(sumBaseNx, sumBaseNy, sumBaseNz);
+      const nX = nLen > 1e-4 ? sumBaseNx / nLen : 0;
+      const nY = Math.max(0.45, nLen > 1e-4 ? sumBaseNy / nLen : 1);
+      const nZ = nLen > 1e-4 ? sumBaseNz / nLen : 0;
+      const soilSoftness = primaryMudWeight / deformableGroundedCount;
+      const kBelly = this.config.massKg * 14.0;
+      const cBelly = this.config.massKg * 2.2;
+      const maxProbeSupport = this.config.massKg * 9.81 * 0.28;
+      const muBelly = 0.26 + soilSoftness * 0.24 + wetness * 0.1;
+
+      for (let i = 0; i < this.underbodyProbes.length; i++) {
+        const probe = this.underbodyProbes[i];
+        _probeWorld
+          .set(probe.x, probe.y, probe.z)
+          .applyQuaternion(_currQuat)
+          .add(_currPos);
+
+        const basePlaneY = avgY - (nX * (_probeWorld.x - avgX) + nZ * (_probeWorld.z - avgZ)) / nY;
+        const deformY = this.terrainDeformation.getHeightOffsetAt(_probeWorld.x, _probeWorld.z);
+        const surfY = basePlaneY + deformY;
+        const penetration = surfY - _probeWorld.y;
+
+        if (penetration > 0) {
+          this.underbodyContact = true;
+          if (penetration > this.underbodyPenetration) {
+            this.underbodyPenetration = penetration;
+          }
+
+          _relPt.set(_probeWorld.x - com.x, _probeWorld.y - com.y, _probeWorld.z - com.z);
+          _ptVel.crossVectors(_angVel, _relPt).add(_linVel);
+
+          const rawSupport = (penetration * kBelly + Math.max(0, -_ptVel.y) * cBelly) * probe.areaScale;
+          const fNorm = Math.min(maxProbeSupport, Math.max(0, rawSupport));
+
+          const hSpeed = Math.hypot(_ptVel.x, _ptVel.z);
+          const dragRamp = Math.min(1, hSpeed * 8.0);
+          const dragMag = fNorm * muBelly * dragRamp;
+          this.underbodyDragN += dragMag;
+
+          _force.set(
+            hSpeed > 1e-4 ? -(_ptVel.x / hSpeed) * dragMag : 0,
+            fNorm * nY,
+            hSpeed > 1e-4 ? -(_ptVel.z / hSpeed) * dragMag : 0,
+          );
+
+          const applyY = Math.min(_probeWorld.y, com.y - 0.08);
+          this.body.addForceAtPoint(
+            { x: _force.x, y: _force.y, z: _force.z },
+            { x: _probeWorld.x, y: applyY, z: _probeWorld.z },
+            true,
+          );
+        }
       }
     }
 

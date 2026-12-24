@@ -280,6 +280,8 @@ export class HUD {
         <div class="flex justify-between"><span>Calls / Tris</span><span>${p.drawCalls} / ${Math.round(p.triangles / 1000)}k</span></div>
         <div class="flex justify-between"><span>Particles</span><span>${p.activeParticles}</span></div>
         <div class="flex justify-between"><span>Deform</span><span>${p.deformChunks} ch / ${p.deformMs.toFixed(2)} ms</span></div>
+        <div class="flex justify-between"><span>Coll</span><span>${p.deformCollChunks} ch / ${p.deformCollMs.toFixed(2)} ms (#${p.deformCollRebuilds})</span></div>
+        <div class="flex justify-between"><span>Belly</span><span>${t.underbodyContact ? `Hit (${Math.round(t.underbodyDragN)} N)` : 'Clear'}</span></div>
         <div class="flex justify-between"><span>Res</span><span>${p.resolution}</span></div>
       `;
     }

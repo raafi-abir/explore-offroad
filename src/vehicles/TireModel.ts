@@ -32,6 +32,9 @@ export class TireModel {
     out: TireForces,
     holdStatic = false,
     staticDeflection = 0,
+    rutDepth = 0,
+    compaction = 0,
+    wetness = 0,
   ): TireForces {
     if (normalForce <= 1) {
       out.fx = 0;
@@ -54,14 +57,63 @@ export class TireModel {
         ? 0
         : -Math.atan2(vLat, Math.max(absLong, 0.85));
 
-    const muLong = surface.friction * tireLongGrip;
-    const muLat = surface.friction * tireLatGrip * surface.lateralGripScale;
+    // Soil interaction modifiers (exact 1.0 / 0.0 identity on untouched surfaces & rock/water!)
+    const isDeformable =
+      surface.type === 'mud' ||
+      surface.type === 'dirt' ||
+      surface.type === 'gravel' ||
+      surface.type === 'grass';
+    const rutNorm = isDeformable ? Math.min(1, rutDepth / Math.max(0.2, wheelRadius * 0.65)) : 0;
+
+    let soilGripScale = 1.0;
+    let rutLatChannelScale = 1.0;
+    let extraBulldozeCrr = 0;
+    let softSlipPenalty = 0;
+
+    if (isDeformable && (rutDepth > 0.002 || compaction > 0.01)) {
+      if (surface.type === 'mud') {
+        // Shallow compaction firms slightly; deep churned mud turns soupy & loses peak traction
+        const compactBonus = compaction * (1 - rutNorm) * 0.05;
+        const churnLoss = rutNorm * (0.14 + 0.14 * wetness);
+        soilGripScale = Math.max(0.68, 1 + compactBonus - churnLoss);
+        rutLatChannelScale = 1 + rutNorm * 0.22;
+        extraBulldozeCrr = rutNorm * (0.095 + 0.045 * wetness);
+        softSlipPenalty = 0.22 + 0.08 * wetness;
+      } else if (surface.type === 'dirt') {
+        const compactBonus = compaction * (1 - rutNorm) * 0.07;
+        const churnLoss = rutNorm * (0.06 + 0.10 * wetness);
+        soilGripScale = Math.max(0.78, 1 + compactBonus - churnLoss);
+        rutLatChannelScale = 1 + rutNorm * 0.16;
+        extraBulldozeCrr = rutNorm * (0.052 + 0.025 * wetness);
+        softSlipPenalty = 0.14 + 0.06 * wetness;
+      } else if (surface.type === 'gravel') {
+        soilGripScale = Math.max(0.84, 1 - rutNorm * 0.10);
+        rutLatChannelScale = 1 + rutNorm * 0.08;
+        extraBulldozeCrr = rutNorm * 0.032;
+        softSlipPenalty = 0.12;
+      } else {
+        // Flattened grass slightly lowers grip when wet
+        soilGripScale = Math.max(0.86, 1 - compaction * (0.04 + 0.08 * wetness));
+        extraBulldozeCrr = rutNorm * 0.022;
+        softSlipPenalty = 0.08;
+      }
+    }
+
+    const muLong = surface.friction * tireLongGrip * soilGripScale;
+    const muLat = surface.friction * tireLatGrip * surface.lateralGripScale * soilGripScale * rutLatChannelScale;
     const maxLongForce = normalForce * muLong;
     const maxLatForce = normalForce * muLat;
 
     // Curve shapes: peak near slip ratio ~0.16, slip angle ~8-11 deg
     let fx = TireModel.pacejka(slipRatio, 7.2, maxLongForce, 1.36);
     let fy = TireModel.pacejka(slipAngleRad, 5.4, maxLatForce, 1.32);
+
+    // Excessive wheelspin in soft soil shears loose material and drops forward thrust realistically
+    const absSlip = Math.abs(slipRatio);
+    if (softSlipPenalty > 0 && absSlip > 0.36 && !holdStatic) {
+      const spinOver = Math.min(1, (absSlip - 0.36) / 0.85);
+      fx *= 1 - softSlipPenalty * spinOver;
+    }
 
     // At near-zero speed on a locked/braked wheel, model tread rubber elastic static hold
     // (LuGre/Dahl bristle spring-damper) strictly clamped by Coulomb limit maxLongForce:
@@ -86,20 +138,20 @@ export class TireModel {
     const nx = maxLongForce > 1 ? fx / maxLongForce : 0;
     const ny = maxLatForce > 1 ? fy / maxLatForce : 0;
     const magSq = nx * nx + ny * ny;
-    let isSliding = Math.abs(slipRatio) > 0.26 || Math.abs(slipAngleRad) > 0.22;
+    let isSliding = absSlip > 0.26 || Math.abs(slipAngleRad) > 0.22;
 
     if (magSq > 1.0) {
       const invMag = 1 / Math.sqrt(magSq);
-      // Slight friction drop when sliding past peak traction
-      const slideDrop = 0.92;
+      // Slight friction drop when sliding past peak traction (stronger on loose soft soil)
+      const slideDrop = isDeformable && softSlipPenalty > 0 ? Math.max(0.76, 0.92 - softSlipPenalty * 0.4) : 0.92;
       fx *= invMag * slideDrop;
       fy *= invMag * slideDrop;
       isSliding = true;
     }
 
-    // Rolling resistance opposing wheel motion (stronger in mud & water)
+    // Rolling resistance opposing wheel motion (stronger in mud, water, and deep carved ruts!)
     // Smooth linear ramp over 0.08 m/s avoids discontinuity at zero while settling naturally without long creep.
-    const crr = surface.rollingResistance;
+    const crr = surface.rollingResistance + extraBulldozeCrr;
     const rrForce = -Math.sign(vLong) * normalForce * crr * Math.min(1, Math.abs(vLong) * 12.0);
 
     out.fx = fx + rrForce;

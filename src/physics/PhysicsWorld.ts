@@ -1,6 +1,6 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import { PHYSICS_CONFIG } from '../config/GameConfig';
-import { PHYSICS_DEFAULTS } from './PhysicsConfig';
+import { makeInteractionGroups, PHYSICS_DEFAULTS, PHYSICS_LAYERS } from './PhysicsConfig';
 
 export interface RayHitResult {
   hit: boolean;
@@ -56,15 +56,11 @@ export class PhysicsWorld {
 
   /**
    * Builds a Rapier heightfield matching a world-centered terrain grid.
-   * Heights must be ordered column-major: `heights[ix + iz * (segments + 1)]`.
+   * Heights must be ordered column-major: `heights[iz + ix * (segments + 1)]`.
    */
   addTerrainHeightfield(segments: number, worldSize: number, heights: Float32Array): RAPIER.Collider {
-    // Convert row-major heights[ix + iz*(N+1)] into Rapier's expected col-major order.
-    // In Rapier JS heightfield(nrows, ncols, heights, scale):
-    // vertex (row, col) is at index `col * (nrows + 1) + row`, mapped to:
-    //   x = (row / nrows - 0.5) * scale.x
-    //   z = (col / ncols - 0.5) * scale.z
-    // Wait: index `row + col * (nrows + 1)` matches our ix + iz * (segments + 1) directly!
+    // In Rapier JS (@dimforge/rapier3d-compat 0.21) heightfield(nrows, ncols, heights, scale):
+    // vertex (row=iz, col=ix) is at index `iz + ix * (nrows + 1)`.
     const bodyDesc = this.rapier.RigidBodyDesc.fixed();
     const body = this.world.createRigidBody(bodyDesc);
     const scale = { x: worldSize, y: 1.0, z: worldSize };
@@ -79,14 +75,50 @@ export class PhysicsWorld {
   }
 
   /**
-   * Alternative trimesh collider for guaranteed 1:1 visual/physics terrain alignment
-   * across every triangle diagonal.
+   * Adds a localized terrain collision chunk heightfield on TERRAIN_COLLISION layer
+   * so vehicle chassis rigid bodies collide with real excavated terrain geometry.
+   * Heights must be ordered column-major: `heights[row + col * (segments + 1)]`.
    */
-  addTerrainTrimesh(vertices: Float32Array, indices: Uint32Array): RAPIER.Collider {
+  addTerrainChunkHeightfield(
+    centerX: number,
+    centerZ: number,
+    chunkSize: number,
+    segments: number,
+    heights: Float32Array,
+  ): { body: RAPIER.RigidBody; collider: RAPIER.Collider } {
+    const bodyDesc = this.rapier.RigidBodyDesc.fixed().setTranslation(centerX, 0, centerZ);
+    const body = this.world.createRigidBody(bodyDesc);
+    const scale = { x: chunkSize, y: 1.0, z: chunkSize };
+    const colDesc = this.rapier.ColliderDesc.heightfield(segments, segments, heights, scale)
+      .setFriction(PHYSICS_DEFAULTS.terrainFriction)
+      .setRestitution(PHYSICS_DEFAULTS.terrainRestitution)
+      .setCollisionGroups(makeInteractionGroups(PHYSICS_LAYERS.TERRAIN_COLLISION, PHYSICS_LAYERS.VEHICLE));
+    const collider = this.world.createCollider(colDesc, body);
+    this.colliderTags.set(collider.handle, 'terrain_chunk');
+    return { body, collider };
+  }
+
+  removeTerrainChunkHeightfield(entry: { body: RAPIER.RigidBody; collider: RAPIER.Collider }): void {
+    this.colliderTags.delete(entry.collider.handle);
+    this.world.removeCollider(entry.collider, false);
+    this.world.removeRigidBody(entry.body);
+  }
+
+  /**
+   * Alternative trimesh collider for guaranteed 1:1 visual/physics terrain alignment
+   * across every triangle diagonal. When `useLayeredGroups` is true, chassis rigid bodies
+   * bypass this un-excavated mesh and collide with live-updated chunk heightfields instead.
+   */
+  addTerrainTrimesh(vertices: Float32Array, indices: Uint32Array, useLayeredGroups = false): RAPIER.Collider {
     const body = this.world.createRigidBody(this.rapier.RigidBodyDesc.fixed());
     const colDesc = this.rapier.ColliderDesc.trimesh(vertices, indices)
       .setFriction(PHYSICS_DEFAULTS.terrainFriction)
       .setRestitution(PHYSICS_DEFAULTS.terrainRestitution);
+    if (useLayeredGroups) {
+      colDesc.setCollisionGroups(
+        makeInteractionGroups(PHYSICS_LAYERS.TERRAIN, PHYSICS_LAYERS.RAY),
+      );
+    }
     const collider = this.world.createCollider(colDesc, body);
     this.worldBodies.push(body);
     this.worldColliders.push(collider);
@@ -113,7 +145,13 @@ export class PhysicsWorld {
     const body = this.world.createRigidBody(bodyDesc);
     const colDesc = this.rapier.ColliderDesc.cuboid(hx, hy, hz)
       .setFriction(1.0)
-      .setRestitution(0.05);
+      .setRestitution(0.05)
+      .setCollisionGroups(
+        makeInteractionGroups(
+          PHYSICS_LAYERS.PROPS,
+          PHYSICS_LAYERS.VEHICLE | PHYSICS_LAYERS.RAY,
+        ),
+      );
     const collider = this.world.createCollider(colDesc, body);
     this.worldBodies.push(body);
     this.worldColliders.push(collider);
@@ -126,7 +164,13 @@ export class PhysicsWorld {
     const body = this.world.createRigidBody(bodyDesc);
     const colDesc = this.rapier.ColliderDesc.ball(radius)
       .setFriction(0.95)
-      .setRestitution(0.08);
+      .setRestitution(0.08)
+      .setCollisionGroups(
+        makeInteractionGroups(
+          PHYSICS_LAYERS.PROPS,
+          PHYSICS_LAYERS.VEHICLE | PHYSICS_LAYERS.RAY,
+        ),
+      );
     const collider = this.world.createCollider(colDesc, body);
     this.worldBodies.push(body);
     this.worldColliders.push(collider);
@@ -152,7 +196,13 @@ export class PhysicsWorld {
     const body = this.world.createRigidBody(bodyDesc);
     const colDesc = this.rapier.ColliderDesc.cylinder(halfHeight, radius)
       .setFriction(0.85)
-      .setRestitution(0.08);
+      .setRestitution(0.08)
+      .setCollisionGroups(
+        makeInteractionGroups(
+          PHYSICS_LAYERS.PROPS,
+          PHYSICS_LAYERS.VEHICLE | PHYSICS_LAYERS.RAY,
+        ),
+      );
     const collider = this.world.createCollider(colDesc, body);
     this.worldBodies.push(body);
     this.worldColliders.push(collider);
@@ -183,7 +233,10 @@ export class PhysicsWorld {
       maxDist,
       true,
       undefined,
-      undefined,
+      makeInteractionGroups(
+        PHYSICS_LAYERS.RAY,
+        PHYSICS_LAYERS.TERRAIN | PHYSICS_LAYERS.PROPS,
+      ),
       undefined,
       excludeBody,
     );

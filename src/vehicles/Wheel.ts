@@ -33,6 +33,8 @@ export class Wheel {
   public suspensionCompressionRatio = 0;
   public wheelInertia: number;
   public staticDeflection = 0; // elastic rubber contact-patch deflection (m) for static hold
+  public rutDepth = 0;
+  public compaction = 0;
 
   constructor(public readonly config: WheelMountConfig) {
     this.suspension = new Suspension(
@@ -58,6 +60,8 @@ export class Wheel {
     this.waterDepth = 0;
     this.suspensionCompressionRatio = 0;
     this.staticDeflection = 0;
+    this.rutDepth = 0;
+    this.compaction = 0;
     this.forces.fx = 0;
     this.forces.fy = 0;
     this.forces.slipRatio = 0;

@@ -826,6 +826,9 @@ export class Game {
             activeParticles: this.weather.activeParticleCount,
             deformChunks: this.world.deformationRenderer.activeRenderChunkCount,
             deformMs: this.world.deformation.lastFlushMs + this.world.deformationRenderer.lastUploadMs,
+            deformCollChunks: this.world.terrainCollision.deformedCollisionChunks,
+            deformCollMs: this.world.terrainCollision.lastRebuildMs,
+            deformCollRebuilds: this.world.terrainCollision.totalRebuilds,
             resolution: `${dom.width}×${dom.height}`,
           };
           this.state.telemetry = {
@@ -844,6 +847,8 @@ export class Game {
             headlightsOn: this.vehicle.headlightsOn,
             isRolled: this.vehicle.isRolled,
             mudLevel: this.vehicle.mudLevel,
+            underbodyContact: this.vehicle.underbodyContact,
+            underbodyDragN: this.vehicle.underbodyDragN,
             wheels: this.vehicle.getWheelTelemetry(),
           };
           this.hud.update(this.state, 0.04);
