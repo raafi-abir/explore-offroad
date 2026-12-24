@@ -1,0 +1,201 @@
+@import "tailwindcss";
+
+:root {
+  --font-display: "Barlow Condensed", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --accent: #d97706;
+  --accent-bright: #f59e0b;
+  --surface: rgba(16, 18, 21, 0.88);
+  --surface-solid: #14171a;
+  --surface-elevated: rgba(24, 28, 32, 0.94);
+  --hairline: rgba(242, 240, 236, 0.14);
+  --text-primary: #f2f0ec;
+  --text-muted: rgba(242, 240, 236, 0.62);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: #0e1012;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom subtle range input for settings */
+input[type="range"].sim-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(242, 240, 236, 0.18);
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].sim-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent-bright);
+  border: 2px solid #14171a;
+  cursor: pointer;
+  transition: transform 0.15s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].sim-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.15);
+}
+
+input[type="range"].sim-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent-bright);
+  border: 2px solid #14171a;
+  cursor: pointer;
+}
+
+/* Thin scrollbar for garage/mission drawers */
+.sim-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.sim-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sim-scroll::-webkit-scrollbar-thumb {
+  background: rgba(242, 240, 236, 0.18);
+  border-radius: 3px;
+}
+
+.sim-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(242, 240, 236, 0.32);
+}
+
+/* Smooth panel transitions (compositor-only) */
+.ui-fade-enter {
+  opacity: 0;
+  transform: translateY(8px);
+}
+
+.ui-panel-transition {
+  transition: opacity 0.18s cubic-bezier(0.16, 1, 0.3, 1),
+    transform 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Zero backdrop-filter over active WebGL canvas for optimal performance */
+.sim-surface {
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+}
+
+.sim-surface-strong {
+  background: var(--surface-elevated);
+  border: 1px solid var(--hairline);
+}
+
+.sim-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  white-space: nowrap;
+  flex-shrink: 0;
+  min-height: 40px;
+  padding: 0 1.25rem;
+  border-radius: 4px;
+  font-weight: 600;
+  font-size: 0.875rem;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: background-color 0.15s cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 0.15s cubic-bezier(0.16, 1, 0.3, 1),
+    color 0.15s cubic-bezier(0.16, 1, 0.3, 1),
+    transform 0.12s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.sim-btn:active {
+  transform: translateY(1px);
+}
+
+.sim-btn:focus-visible {
+  outline: 2px solid var(--accent-bright);
+  outline-offset: 2px;
+}
+
+.sim-btn-primary {
+  background: var(--accent);
+  color: #0e1012;
+  border: 1px solid var(--accent-bright);
+}
+
+.sim-btn-primary:hover {
+  background: var(--accent-bright);
+}
+
+.sim-btn-ghost {
+  background: rgba(242, 240, 236, 0.06);
+  color: var(--text-primary);
+  border: 1px solid var(--hairline);
+}
+
+.sim-btn-ghost:hover {
+  background: rgba(242, 240, 236, 0.12);
+  border-color: rgba(242, 240, 236, 0.28);
+}
+
+.sim-btn-text {
+  background: transparent;
+  color: var(--text-muted);
+  border: 1px solid transparent;
+  padding: 0 0.75rem;
+}
+
+.sim-btn-text:hover {
+  color: var(--text-primary);
+}
+
+/* Soft edge scrims over live 3D title screen */
+.title-scrim-left {
+  background: linear-gradient(
+    90deg,
+    rgba(11, 13, 15, 0.86) 0%,
+    rgba(11, 13, 15, 0.54) 42%,
+    rgba(11, 13, 15, 0.1) 75%,
+    rgba(11, 13, 15, 0) 100%
+  );
+}
+
+.title-scrim-bottom {
+  background: linear-gradient(
+    0deg,
+    rgba(11, 13, 15, 0.78) 0%,
+    rgba(11, 13, 15, 0.25) 45%,
+    rgba(11, 13, 15, 0) 100%
+  );
+}

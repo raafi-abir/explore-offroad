@@ -1,0 +1,6 @@
+{
+  "name": "OFFROAD",
+  "description": "Browser-based 3D off-road driving simulator with Rapier rigid-body physics, raycast suspension, multiple 4x4 and 6x6 vehicles, wilderness and mountain environments, free roam, and trail missions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
