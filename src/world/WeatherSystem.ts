@@ -171,6 +171,25 @@ export class WeatherSystem {
     }
   }
 
+  /** Pooled metallic spark spray for hard rock/chassis impacts (zero allocations). */
+  emitSparks(x: number, y: number, z: number, count = 10, spread = 5.4): void {
+    for (let i = 0; i < count; i++) {
+      const hot = Math.random() > 0.35;
+      this.spawn(
+        x + (Math.random() - 0.5) * 0.25,
+        y + (Math.random() - 0.5) * 0.2,
+        z + (Math.random() - 0.5) * 0.25,
+        (Math.random() - 0.5) * spread,
+        1.8 + Math.random() * spread * 0.7,
+        (Math.random() - 0.5) * spread,
+        0.22 + Math.random() * 0.22,
+        1.0,
+        hot ? 0.78 : 0.45,
+        hot ? 0.28 : 0.12,
+      );
+    }
+  }
+
   private spawn(
     x: number,
     y: number,
@@ -219,6 +238,26 @@ export class WeatherSystem {
       if (this.emitAccum >= 1) {
         this.emitAccum = 0;
         vehicle.getForwardVector(this.tmpFwd);
+
+        // Subtle radiator steam/smoke from hood when engine health drops below 55%
+        const engH = vehicle.damage.mechanical.engine;
+        if (engH < 0.55 && Math.random() < (0.55 - engH) * 1.45) {
+          vehicle.getPosition(this.tmpPos);
+          const hoodDist = vehicle.config.appearance.bodyLength * 0.34;
+          const dark = engH < 0.25 ? 0.28 : 0.72;
+          this.spawn(
+            this.tmpPos.x + this.tmpFwd.x * hoodDist + (Math.random() - 0.5) * 0.3,
+            this.tmpPos.y + vehicle.config.chassisHalfExtents.y + 0.18,
+            this.tmpPos.z + this.tmpFwd.z * hoodDist + (Math.random() - 0.5) * 0.3,
+            (Math.random() - 0.5) * 0.6,
+            1.6 + Math.random() * 0.9,
+            (Math.random() - 0.5) * 0.6,
+            0.75 + Math.random() * 0.55,
+            dark,
+            dark,
+            dark * 1.02,
+          );
+        }
 
         for (let i = 0; i < vehicle.wheels.length; i++) {
           const w = vehicle.wheels[i];

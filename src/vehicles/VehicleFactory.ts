@@ -3,10 +3,35 @@ import type { VehicleConfig } from './VehicleConfig';
 import type { TireType, VehicleCustomization } from '../config/GameConfig';
 import { DEFAULT_CUSTOMIZATIONS } from '../config/GameConfig';
 
+import type { BodyZoneId } from './VehicleDamage';
+
+export interface DamagePartRef {
+  mesh: THREE.Mesh;
+  basePos: THREE.Vector3;
+  baseRot: THREE.Euler;
+  baseScale: THREE.Vector3;
+}
+
+export interface ScuffDecalRef {
+  zone: BodyZoneId;
+  mesh: THREE.Mesh;
+  material: THREE.MeshBasicMaterial;
+}
+
+export interface VehicleDamageParts {
+  zones: Partial<Record<BodyZoneId, DamagePartRef[]>>;
+  scuffDecals: ScuffDecalRef[];
+  hlLeftMat: THREE.MeshStandardMaterial;
+  hlRightMat: THREE.MeshStandardMaterial;
+  tlLeftMat: THREE.MeshStandardMaterial;
+  tlRightMat: THREE.MeshStandardMaterial;
+}
+
 export interface WheelVisualRig {
   pivot: THREE.Group;
   spinGroup: THREE.Group;
   strut: THREE.Mesh;
+  tireMesh: THREE.Mesh;
   mountLocal: THREE.Vector3;
 }
 
@@ -35,9 +60,47 @@ export interface VehicleVisualRig {
   rightBlinkMat: THREE.MeshStandardMaterial;
   cockpit: CockpitClusterController;
   debugLines: THREE.LineSegments | null;
+  damageParts: VehicleDamageParts;
 }
 
 const tireTexCache = new Map<TireType, { map: THREE.CanvasTexture; bump: THREE.CanvasTexture }>();
+let sharedScuffTex: THREE.CanvasTexture | null = null;
+
+function getScuffTexture(): THREE.CanvasTexture {
+  if (sharedScuffTex) return sharedScuffTex;
+  const size = 128;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d')!;
+  ctx.clearRect(0, 0, size, size);
+
+  // Soft dark dent smudge + metallic edge scrapes
+  const grad = ctx.createRadialGradient(size * 0.5, size * 0.5, 4, size * 0.5, size * 0.5, size * 0.46);
+  grad.addColorStop(0, 'rgba(18,16,15,0.88)');
+  grad.addColorStop(0.55, 'rgba(38,34,30,0.52)');
+  grad.addColorStop(1, 'rgba(38,34,30,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Horizontal scrape scratches
+  for (let i = 0; i < 14; i++) {
+    const y = 26 + ((i * 37) % 76);
+    const x = 14 + ((i * 23) % 34);
+    const len = 32 + ((i * 19) % 52);
+    ctx.strokeStyle = i % 3 === 0 ? 'rgba(190,196,204,0.72)' : 'rgba(16,15,14,0.75)';
+    ctx.lineWidth = i % 3 === 0 ? 1.4 : 2.1;
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + len, y + ((i % 2 === 0 ? 1 : -1) * 4));
+    ctx.stroke();
+  }
+
+  sharedScuffTex = new THREE.CanvasTexture(c);
+  sharedScuffTex.colorSpace = THREE.SRGBColorSpace;
+  sharedScuffTex.userData.shared = true;
+  return sharedScuffTex;
+}
 
 function getTireTextures(tireType: TireType): { map: THREE.CanvasTexture; bump: THREE.CanvasTexture } {
   const existing = tireTexCache.get(tireType);
@@ -350,6 +413,53 @@ export class VehicleFactory {
       roughness: 0.25,
     });
 
+    const hlLeftMat = headlightMat.clone();
+    const hlRightMat = headlightMat.clone();
+    const tlLeftMat = brakeLightMat.clone();
+    const tlRightMat = brakeLightMat.clone();
+
+    const zones: Partial<Record<BodyZoneId, DamagePartRef[]>> = {};
+    const scuffDecals: ScuffDecalRef[] = [];
+    const registerZonePart = (zone: BodyZoneId, mesh: THREE.Mesh): THREE.Mesh => {
+      if (!zones[zone]) zones[zone] = [];
+      zones[zone]!.push({
+        mesh,
+        basePos: mesh.position.clone(),
+        baseRot: mesh.rotation.clone(),
+        baseScale: mesh.scale.clone(),
+      });
+      return mesh;
+    };
+    const scuffTex = getScuffTexture();
+    const addScuffDecal = (
+      zone: BodyZoneId,
+      pw: number,
+      ph: number,
+      x: number,
+      y: number,
+      z: number,
+      rx = 0,
+      ry = 0,
+      rz = 0,
+    ) => {
+      const mat = new THREE.MeshBasicMaterial({
+        map: scuffTex,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+        polygonOffset: true,
+        polygonOffsetFactor: -2,
+        polygonOffsetUnits: -2,
+        side: THREE.DoubleSide,
+      });
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(pw, ph), mat);
+      m.position.set(x, y, z);
+      m.rotation.set(rx, ry, rz);
+      m.visible = false;
+      chassisGroup.add(m);
+      scuffDecals.push({ zone, mesh: m, material: mat });
+    };
+
     const addPart = (
       geo: THREE.BufferGeometry,
       mat: THREE.Material,
@@ -360,6 +470,7 @@ export class VehicleFactory {
       ry = 0,
       rz = 0,
       castShadow = true,
+      zone?: BodyZoneId,
     ): THREE.Mesh => {
       const m = new THREE.Mesh(geo, mat);
       m.position.set(x, y, z);
@@ -367,6 +478,7 @@ export class VehicleFactory {
       m.castShadow = castShadow;
       m.receiveShadow = true;
       chassisGroup.add(m);
+      if (zone) registerZonePart(zone, m);
       return m;
     };
 
@@ -394,13 +506,13 @@ export class VehicleFactory {
       addPart(new THREE.BoxGeometry(w + 0.01, 0.2, l * 0.99), lowerMudMat, 0, -0.08, 0);
       addPart(new THREE.BoxGeometry(w, 0.46, l), paintMat, 0, 0.22, 0);
       // Hood contour + raised power dome + crease vents
-      addPart(new THREE.BoxGeometry(w * 0.9, 0.12, 1.52), paintMat, 0, 0.48, -1.55, 0.03, 0, 0);
-      addPart(new THREE.BoxGeometry(0.66, 0.09, 0.72), trimMat, 0, 0.55, -1.48);
-      addPart(new THREE.BoxGeometry(0.16, 0.04, 0.28), accentMat, -0.58, 0.54, -1.35);
-      addPart(new THREE.BoxGeometry(0.16, 0.04, 0.28), accentMat, 0.58, 0.54, -1.35);
+      addPart(new THREE.BoxGeometry(w * 0.9, 0.12, 1.52), paintMat, 0, 0.48, -1.55, 0.03, 0, 0, true, 'hood');
+      addPart(new THREE.BoxGeometry(0.66, 0.09, 0.72), trimMat, 0, 0.55, -1.48, 0, 0, 0, true, 'hood');
+      addPart(new THREE.BoxGeometry(0.16, 0.04, 0.28), accentMat, -0.58, 0.54, -1.35, 0, 0, 0, true, 'hood');
+      addPart(new THREE.BoxGeometry(0.16, 0.04, 0.28), accentMat, 0.58, 0.54, -1.35, 0, 0, 0, true, 'hood');
       // Cab greenhouse + roof drip rails
       addPart(new THREE.BoxGeometry(w * 0.9, 0.66, 1.72), paintMat, 0, 0.74, -0.18);
-      addPart(new THREE.BoxGeometry(w * 0.88, 0.05, 1.66), accentMat, 0, 1.07, -0.18);
+      addPart(new THREE.BoxGeometry(w * 0.88, 0.05, 1.66), accentMat, 0, 1.07, -0.18, 0, 0, 0, true, 'roof');
       // Windows
       addPart(new THREE.BoxGeometry(w * 0.82, 0.52, 0.05), glassMat, 0, 0.74, -1.06, -0.32, 0, 0, false);
       addPart(new THREE.BoxGeometry(w * 0.78, 0.44, 0.05), glassMat, 0, 0.74, 0.68, 0, 0, 0, false);
@@ -408,10 +520,16 @@ export class VehicleFactory {
       addPart(new THREE.BoxGeometry(0.05, 0.44, 1.38), glassMat, w * 0.455, 0.74, -0.18, 0, 0, 0, false);
       // Door handles & subtle body seam trim
       for (const s of [-1, 1]) {
-        addPart(new THREE.BoxGeometry(0.04, 0.05, 0.22), chromeMat, s * (w * 0.51), 0.38, -0.12);
-        addPart(new THREE.BoxGeometry(0.04, 0.05, 0.2), chromeMat, s * (w * 0.51), 0.38, 0.48);
-        addPart(new THREE.BoxGeometry(0.03, 0.04, l * 0.65), trimMat, s * (w * 0.505), 0.28, 0.15);
+        const doorZ: BodyZoneId = s < 0 ? 'leftDoor' : 'rightDoor';
+        const sideZ: BodyZoneId = s < 0 ? 'leftSide' : 'rightSide';
+        addPart(new THREE.BoxGeometry(0.04, 0.05, 0.22), chromeMat, s * (w * 0.51), 0.38, -0.12, 0, 0, 0, true, doorZ);
+        addPart(new THREE.BoxGeometry(0.04, 0.05, 0.2), chromeMat, s * (w * 0.51), 0.38, 0.48, 0, 0, 0, true, doorZ);
+        addPart(new THREE.BoxGeometry(0.03, 0.04, l * 0.65), trimMat, s * (w * 0.505), 0.28, 0.15, 0, 0, 0, true, sideZ);
       }
+      addScuffDecal('hood', w * 0.68, 0.96, 0, 0.56, -1.62, -Math.PI / 2 + 0.03, 0, 0);
+      addScuffDecal('roof', w * 0.66, 1.15, 0, 1.11, -0.18, -Math.PI / 2, 0, 0);
+      addScuffDecal('leftDoor', 1.25, 0.46, -w * 0.512, 0.22, -0.05, 0, -Math.PI / 2, 0);
+      addScuffDecal('rightDoor', 1.25, 0.46, w * 0.512, 0.22, -0.05, 0, Math.PI / 2, 0);
       // Front slatted grille with chrome frame
       addPart(new THREE.BoxGeometry(w * 0.54, 0.3, 0.08), chromeMat, 0, 0.22, -l * 0.5 - 0.01);
       for (let gy = -0.09; gy <= 0.09; gy += 0.06) {
@@ -457,10 +575,10 @@ export class VehicleFactory {
       // Lower mud-splashed rocker skirt + boxy overland wagon hull
       addPart(new THREE.BoxGeometry(w + 0.01, 0.22, l * 0.99), lowerMudMat, 0, -0.06, 0);
       addPart(new THREE.BoxGeometry(w, 0.48, l), paintMat, 0, 0.24, 0);
-      addPart(new THREE.BoxGeometry(w * 0.92, 0.1, 1.22), paintMat, 0, 0.52, -1.42);
+      addPart(new THREE.BoxGeometry(w * 0.92, 0.1, 1.22), paintMat, 0, 0.52, -1.42, 0, 0, 0, true, 'hood');
       addPart(new THREE.BoxGeometry(w * 0.92, 0.72, 2.75), paintMat, 0, 0.82, 0.38);
       // Contrast white/cream alpine roof cap
-      addPart(new THREE.BoxGeometry(w * 0.94, 0.09, 2.8), new THREE.MeshStandardMaterial({ color: 0xded9cf, roughness: 0.52 }), 0, 1.22, 0.38);
+      addPart(new THREE.BoxGeometry(w * 0.94, 0.09, 2.8), new THREE.MeshStandardMaterial({ color: 0xded9cf, roughness: 0.52 }), 0, 1.22, 0.38, 0, 0, 0, true, 'roof');
       // Pinstripe accent
       addPart(new THREE.BoxGeometry(w + 0.02, 0.08, l * 0.92), new THREE.MeshStandardMaterial({ color: ap.accentColor, roughness: 0.45 }), 0, 0.28, 0);
       // Windows
@@ -470,9 +588,14 @@ export class VehicleFactory {
       addPart(new THREE.BoxGeometry(0.05, 0.46, 2.38), glassMat, w * 0.465, 0.82, 0.38, 0, 0, 0, false);
       // Door handles & rear ladder
       for (const s of [-1, 1]) {
-        addPart(new THREE.BoxGeometry(0.04, 0.05, 0.2), chromeMat, s * (w * 0.51), 0.42, -0.1);
-        addPart(new THREE.BoxGeometry(0.04, 0.05, 0.2), chromeMat, s * (w * 0.51), 0.42, 0.65);
+        const doorZ: BodyZoneId = s < 0 ? 'leftDoor' : 'rightDoor';
+        addPart(new THREE.BoxGeometry(0.04, 0.05, 0.2), chromeMat, s * (w * 0.51), 0.42, -0.1, 0, 0, 0, true, doorZ);
+        addPart(new THREE.BoxGeometry(0.04, 0.05, 0.2), chromeMat, s * (w * 0.51), 0.42, 0.65, 0, 0, 0, true, doorZ);
       }
+      addScuffDecal('hood', w * 0.68, 0.88, 0, 0.585, -1.42, -Math.PI / 2, 0, 0);
+      addScuffDecal('roof', w * 0.7, 1.85, 0, 1.275, 0.38, -Math.PI / 2, 0, 0);
+      addScuffDecal('leftDoor', 1.4, 0.48, -w * 0.512, 0.24, 0.2, 0, -Math.PI / 2, 0);
+      addScuffDecal('rightDoor', 1.4, 0.48, w * 0.512, 0.24, 0.2, 0, Math.PI / 2, 0);
       addPart(new THREE.BoxGeometry(w * 0.54, 0.28, 0.08), chromeMat, 0, 0.26, -l * 0.5 - 0.01);
       for (let gx = -0.35; gx <= 0.35; gx += 0.14) {
         addPart(new THREE.BoxGeometry(0.03, 0.24, 0.09), trimMat, gx, 0.26, -l * 0.5 - 0.02);
@@ -512,9 +635,9 @@ export class VehicleFactory {
       addPart(new THREE.BoxGeometry(w + 0.01, 0.34, 2.22), lowerMudMat, 0, 0.14, -1.96);
       addPart(new THREE.BoxGeometry(w, 1.08, 2.2), paintMat, 0, 0.82, -1.96);
       // Armored front grille & intake vents
-      addPart(new THREE.BoxGeometry(w * 0.9, 0.48, 0.1), trimMat, 0, 0.38, -3.08);
+      addPart(new THREE.BoxGeometry(w * 0.9, 0.48, 0.1), trimMat, 0, 0.38, -3.08, 0, 0, 0, true, 'hood');
       for (let gy = -0.14; gy <= 0.14; gy += 0.07) {
-        addPart(new THREE.BoxGeometry(w * 0.72, 0.03, 0.12), metalMat, 0, 0.38 + gy, -3.09);
+        addPart(new THREE.BoxGeometry(w * 0.72, 0.03, 0.12), metalMat, 0, 0.38 + gy, -3.09, 0, 0, 0, true, 'hood');
       }
       // Cab windows
       addPart(new THREE.BoxGeometry(w * 0.88, 0.58, 0.05), glassMat, 0, 0.96, -3.06, -0.06, 0, 0, false);
@@ -522,9 +645,15 @@ export class VehicleFactory {
       addPart(new THREE.BoxGeometry(0.05, 0.52, 1.32), glassMat, w * 0.505, 0.96, -2.18, 0, 0, 0, false);
       // Door handles & grab steps
       for (const s of [-1, 1]) {
-        addPart(new THREE.BoxGeometry(0.05, 0.06, 0.24), chromeMat, s * (w * 0.51), 0.62, -1.85);
-        addPart(new THREE.BoxGeometry(0.08, 0.42, 0.14), accentMat, s * (w * 0.5), 0.05, -2.25);
+        const doorZ: BodyZoneId = s < 0 ? 'leftDoor' : 'rightDoor';
+        const sideZ: BodyZoneId = s < 0 ? 'leftSide' : 'rightSide';
+        addPart(new THREE.BoxGeometry(0.05, 0.06, 0.24), chromeMat, s * (w * 0.51), 0.62, -1.85, 0, 0, 0, true, doorZ);
+        addPart(new THREE.BoxGeometry(0.08, 0.42, 0.14), accentMat, s * (w * 0.5), 0.05, -2.25, 0, 0, 0, true, sideZ);
       }
+      addScuffDecal('hood', w * 0.76, 0.58, 0, 0.42, -3.14, 0, Math.PI, 0);
+      addScuffDecal('roof', w * 0.76, 1.5, 0, 1.38, -1.96, -Math.PI / 2, 0, 0);
+      addScuffDecal('leftDoor', 1.35, 0.64, -w * 0.512, 0.48, -1.96, 0, -Math.PI / 2, 0);
+      addScuffDecal('rightDoor', 1.35, 0.64, w * 0.512, 0.48, -1.96, 0, Math.PI / 2, 0);
       // Twin vertical exhaust stacks behind cab
       addPart(new THREE.CylinderGeometry(0.06, 0.065, 1.72, 10), chromeMat, -w * 0.46, 1.05, -0.78);
       addPart(new THREE.CylinderGeometry(0.06, 0.065, 1.72, 10), chromeMat, w * 0.46, 1.05, -0.78);
@@ -562,34 +691,37 @@ export class VehicleFactory {
       chassisGroup.add(cockpit.group);
     }
 
-    // Customizable front bumper options
-    addPart(new THREE.BoxGeometry(w * 1.02, 0.24, 0.26), accentMat, 0, -0.05, -l * 0.5 - 0.06);
+    // Customizable front bumper options (registered for localized front impact deformation!)
+    addPart(new THREE.BoxGeometry(w * 1.02, 0.24, 0.26), accentMat, 0, -0.05, -l * 0.5 - 0.06, 0, 0, 0, true, 'frontBumper');
     if (cust.bumperStyle === 'bullbar' || cust.bumperStyle === 'heavy') {
-      addPart(new THREE.BoxGeometry(w * 0.62, 0.36, 0.08), accentMat, 0, 0.22, -l * 0.5 - 0.16);
-      addPart(new THREE.BoxGeometry(0.32, 0.14, 0.18), metalMat, 0, 0.04, -l * 0.5 - 0.18);
+      addPart(new THREE.BoxGeometry(w * 0.62, 0.36, 0.08), accentMat, 0, 0.22, -l * 0.5 - 0.16, 0, 0, 0, true, 'frontBumper');
+      addPart(new THREE.BoxGeometry(0.32, 0.14, 0.18), metalMat, 0, 0.04, -l * 0.5 - 0.18, 0, 0, 0, true, 'frontBumper');
       // Red tow shackles
-      addPart(new THREE.BoxGeometry(0.08, 0.12, 0.08), jerryCanMat, -0.45, -0.08, -l * 0.5 - 0.22);
-      addPart(new THREE.BoxGeometry(0.08, 0.12, 0.08), jerryCanMat, 0.45, -0.08, -l * 0.5 - 0.22);
+      addPart(new THREE.BoxGeometry(0.08, 0.12, 0.08), jerryCanMat, -0.45, -0.08, -l * 0.5 - 0.22, 0, 0, 0, true, 'frontBumper');
+      addPart(new THREE.BoxGeometry(0.08, 0.12, 0.08), jerryCanMat, 0.45, -0.08, -l * 0.5 - 0.22, 0, 0, 0, true, 'frontBumper');
     }
     if (cust.bumperStyle === 'heavy') {
-      addPart(new THREE.BoxGeometry(w * 1.04, 0.42, 0.08), trimMat, 0, 0.26, -l * 0.5 - 0.19);
-      addPart(new THREE.CylinderGeometry(0.04, 0.04, 0.55, 8), accentMat, -w * 0.45, 0.32, -l * 0.5 - 0.16);
-      addPart(new THREE.CylinderGeometry(0.04, 0.04, 0.55, 8), accentMat, w * 0.45, 0.32, -l * 0.5 - 0.16);
+      addPart(new THREE.BoxGeometry(w * 1.04, 0.42, 0.08), trimMat, 0, 0.26, -l * 0.5 - 0.19, 0, 0, 0, true, 'frontBumper');
+      addPart(new THREE.CylinderGeometry(0.04, 0.04, 0.55, 8), accentMat, -w * 0.45, 0.32, -l * 0.5 - 0.16, 0, 0, 0, true, 'frontBumper');
+      addPart(new THREE.CylinderGeometry(0.04, 0.04, 0.55, 8), accentMat, w * 0.45, 0.32, -l * 0.5 - 0.16, 0, 0, 0, true, 'frontBumper');
     }
-    addPart(new THREE.BoxGeometry(w * 1.02, 0.2, 0.22), accentMat, 0, -0.08, l * 0.5 + 0.04);
+    addPart(new THREE.BoxGeometry(w * 1.02, 0.2, 0.22), accentMat, 0, -0.08, l * 0.5 + 0.04, 0, 0, 0, true, 'rearBumper');
+    addScuffDecal('frontBumper', w * 0.72, 0.26, 0, -0.03, -l * 0.5 - 0.2, 0, Math.PI, 0);
+    addScuffDecal('rearBumper', w * 0.72, 0.22, 0, -0.06, l * 0.5 + 0.16, 0, 0, 0);
 
     // Side mirrors with mounting stalks
     const mirrorZ = ap.style === 'truck6x6' ? -2.45 : -0.78;
     const mirrorY = ap.style === 'truck6x6' ? 0.95 : 0.65;
     for (const s of [-1, 1]) {
-      addPart(new THREE.BoxGeometry(0.18, 0.14, 0.09), trimMat, s * (w * 0.58), mirrorY, mirrorZ);
-      addPart(new THREE.BoxGeometry(0.14, 0.04, 0.04), accentMat, s * (w * 0.5), mirrorY - 0.02, mirrorZ);
+      const mZone: BodyZoneId = s < 0 ? 'leftMirror' : 'rightMirror';
+      addPart(new THREE.BoxGeometry(0.18, 0.14, 0.09), trimMat, s * (w * 0.58), mirrorY, mirrorZ, 0, 0, 0, true, mZone);
+      addPart(new THREE.BoxGeometry(0.14, 0.04, 0.04), accentMat, s * (w * 0.5), mirrorY - 0.02, mirrorZ, 0, 0, 0, true, mZone);
     }
 
-    // Headlights, working SpotLights, turn indicators, brake & reverse lights
-    const hlY = ap.style === 'truck6x6' ? 0.22 : 0.22;
-    addPart(new THREE.BoxGeometry(0.32, 0.16, 0.07), headlightMat, -w * 0.35, hlY, -l * 0.5 - 0.02, 0, 0, 0, false);
-    addPart(new THREE.BoxGeometry(0.32, 0.16, 0.07), headlightMat, w * 0.35, hlY, -l * 0.5 - 0.02, 0, 0, 0, false);
+    // Headlights (independent L/R materials!), working SpotLights, turn indicators, brake & reverse lights
+    const hlY = 0.22;
+    addPart(new THREE.BoxGeometry(0.32, 0.16, 0.07), hlLeftMat, -w * 0.35, hlY, -l * 0.5 - 0.02, 0, 0, 0, false, 'headlightLeft');
+    addPart(new THREE.BoxGeometry(0.32, 0.16, 0.07), hlRightMat, w * 0.35, hlY, -l * 0.5 - 0.02, 0, 0, 0, false, 'headlightRight');
 
     // Turn indicator amber corner lenses
     addPart(new THREE.BoxGeometry(0.12, 0.12, 0.08), leftBlinkMat, -w * 0.46, hlY, -l * 0.5 - 0.01, 0, 0, 0, false);
@@ -609,17 +741,20 @@ export class VehicleFactory {
       headlights.push(spot);
     }
 
-    // Brake & reverse lights
-    addPart(new THREE.BoxGeometry(0.28, 0.18, 0.06), brakeLightMat, -w * 0.36, hlY, l * 0.5 + 0.01, 0, 0, 0, false);
-    addPart(new THREE.BoxGeometry(0.28, 0.18, 0.06), brakeLightMat, w * 0.36, hlY, l * 0.5 + 0.01, 0, 0, 0, false);
+    // Brake & reverse lights (independent L/R taillight materials!)
+    addPart(new THREE.BoxGeometry(0.28, 0.18, 0.06), tlLeftMat, -w * 0.36, hlY, l * 0.5 + 0.01, 0, 0, 0, false, 'taillightLeft');
+    addPart(new THREE.BoxGeometry(0.28, 0.18, 0.06), tlRightMat, w * 0.36, hlY, l * 0.5 + 0.01, 0, 0, 0, false, 'taillightRight');
     addPart(new THREE.BoxGeometry(0.16, 0.08, 0.06), reverseLightMat, -w * 0.36, hlY - 0.14, l * 0.5 + 0.01, 0, 0, 0, false);
     addPart(new THREE.BoxGeometry(0.16, 0.08, 0.06), reverseLightMat, w * 0.36, hlY - 0.14, l * 0.5 + 0.01, 0, 0, 0, false);
 
-    // Wheel arch fender flares
+    // Wheel arch fender flares mapped to front/rear left/right fender zones
     const flareMat = new THREE.MeshStandardMaterial({ color: 0x1e2022, roughness: 0.85, metalness: 0.15 });
     for (const wc of config.wheels) {
       const sign = wc.isLeft ? -1 : 1;
-      addPart(new THREE.BoxGeometry(0.14, 0.12, wc.radius * 2.15), flareMat, sign * (w * 0.49), wc.localY + wc.radius + 0.14, wc.localZ);
+      const fZone: BodyZoneId = wc.axleIndex === 0
+        ? (wc.isLeft ? 'frontLeftFender' : 'frontRightFender')
+        : (wc.isLeft ? 'rearLeftFender' : 'rearRightFender');
+      addPart(new THREE.BoxGeometry(0.14, 0.12, wc.radius * 2.15), flareMat, sign * (w * 0.49), wc.localY + wc.radius + 0.14, wc.localZ, 0, 0, 0, true, fZone);
     }
 
     // Wheels & tires with customization (Steel / Alloy / Beadlock, AT / MT / Rock Crawler)
@@ -716,6 +851,7 @@ export class VehicleFactory {
         pivot,
         spinGroup,
         strut,
+        tireMesh,
         mountLocal: new THREE.Vector3(wc.localX * 0.82, wc.localY + 0.18, wc.localZ),
       });
     }
@@ -749,6 +885,14 @@ export class VehicleFactory {
       rightBlinkMat,
       cockpit,
       debugLines,
+      damageParts: {
+        zones,
+        scuffDecals,
+        hlLeftMat,
+        hlRightMat,
+        tlLeftMat,
+        tlRightMat,
+      },
     };
   }
 }

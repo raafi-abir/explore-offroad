@@ -4,6 +4,8 @@ import { Drivetrain } from './Drivetrain';
 import { Wheel } from './Wheel';
 import type { VehicleConfig } from './VehicleConfig';
 import { VehicleFactory, type VehicleVisualRig } from './VehicleFactory';
+import { VehicleDamage, type SuspensionDamageModifiers, type TireDamageModifiers } from './VehicleDamage';
+import { applyVisualDamageToRig, updateDamagedLightOutputs } from './VehicleDamageVisuals';
 import type { PhysicsWorld, RayHitResult } from '../physics/PhysicsWorld';
 import type { SurfaceManager } from '../physics/SurfaceManager';
 import type { TerrainDeformationField, SoilSample } from '../world/TerrainDeformationField';
@@ -49,6 +51,8 @@ const _rayHit: RayHitResult = {
 };
 const _deformSlope = { nx: 0, nz: 0 };
 const _soilSample: SoilSample = { heightOffset: 0, rutDepth: 0, compaction: 0 };
+const _tireDmgMods: TireDamageModifiers = { gripScale: 1, extraRollingResistance: 0, radiusScale: 1, wobbleAmp: 0 };
+const _suspDmgMods: SuspensionDamageModifiers = { stiffnessScale: 1, dampingScale: 1, sagMeters: 0 };
 const _probeWorld = new THREE.Vector3();
 
 interface UnderbodyProbe {
@@ -70,6 +74,7 @@ export class Vehicle {
   public readonly wheels: Wheel[];
   public readonly drivetrain: Drivetrain;
   public readonly visual: VehicleVisualRig;
+  public readonly damage: VehicleDamage;
 
   public throttle = 0;
   public brake = 0;
@@ -149,6 +154,7 @@ export class Vehicle {
     this.wheels = config.wheels.map((wc) => new Wheel(wc));
     this.wheelOmegas = new Array(this.wheels.length).fill(0);
     this.drivetrain = new Drivetrain(config);
+    this.damage = new VehicleDamage(config, customization?.bumperStyle ?? 'standard');
     this.visual = VehicleFactory.build(config, true, customization);
     this.basePaintColor.copy(this.visual.paintMat.color);
 
@@ -226,6 +232,12 @@ export class Vehicle {
     const yaw = Math.atan2(-fwd.x, -fwd.z);
     const groundY = terrainHeightFn ? terrainHeightFn(t.x, t.z) : Math.max(t.y, this.spawnPos.y);
     this.teleport(t.x, groundY + 1.85, t.z, yaw);
+  }
+
+  repair(): void {
+    this.damage.repairAll();
+    applyVisualDamageToRig(this.visual, this.damage, 0);
+    this.damage.visualDirty = false;
   }
 
   resetToSpawn(): void {
@@ -336,12 +348,18 @@ export class Vehicle {
       this.wheelOmegas[i] = this.wheels[i].omega;
     }
     const forwardSpeed = _linVel.dot(_chassisFwd);
+    const engineTorqueScale = this.damage.getEngineTorqueScale();
+    const drivetrainEffScale = this.damage.getDrivetrainEfficiencyScale();
+    const engineHeatOffsetC = this.damage.getEngineHeatOffsetC();
     const { torques: driveTorques, engineBrakeTorques, shifted } = this.drivetrain.computeWheelTorques(
       dt,
       this.throttle,
       this.wheelOmegas,
       forwardSpeed,
       transmissionMode,
+      engineTorqueScale,
+      drivetrainEffScale,
+      engineHeatOffsetC,
     );
     if (shifted) {
       this.onGearShift?.(shifted.from, shifted.to);
@@ -364,11 +382,19 @@ export class Vehicle {
     let deformableGroundedCount = 0;
     let primaryMudWeight = 0;
 
+    const steerScale = this.damage.getSteeringScale();
+    const steerBias = this.damage.getSteeringBiasRad();
+
     for (let i = 0; i < this.wheels.length; i++) {
       const wheel = this.wheels[i];
       const wc = wheel.config;
+      this.damage.getTireModifiers(i, _tireDmgMods);
+      this.damage.getSuspensionModifiers(i, _suspDmgMods);
+      const effRadius = wc.radius * _tireDmgMods.radiusScale;
 
-      wheel.steerAngle = wc.steerable ? this.steerRad * (wc.steerRatio ?? 1) : 0;
+      wheel.steerAngle = wc.steerable
+        ? Math.max(-0.72, Math.min(0.72, (this.steerRad * steerScale + steerBias) * (wc.steerRatio ?? 1)))
+        : 0;
 
       // Ray starts at upper suspension mount in world space
       _rayOrigin
@@ -431,7 +457,15 @@ export class Vehicle {
         }
       }
 
-      const suspRes = wheel.suspension.update(validHit, hitDist, wc.radius, dt);
+      const suspRes = wheel.suspension.update(
+        validHit,
+        hitDist,
+        effRadius,
+        dt,
+        _suspDmgMods.stiffnessScale,
+        _suspDmgMods.dampingScale,
+        _suspDmgMods.sagMeters,
+      );
       wheel.suspensionCompressionRatio = suspRes.compressionRatio;
       wheel.rutDepth = rutDepth;
       wheel.compaction = compaction;
@@ -626,15 +660,17 @@ export class Vehicle {
         wheel.staticDeflection *= Math.max(0, 1 - 24 * dt);
       }
 
-      // Compute combined-slip Pacejka tire forces coupled with soil rut depth, compaction & wetness
+      // Compute combined-slip Pacejka tire forces coupled with soil rut depth, compaction, wetness & wheel damage
+      this.damage.getTireModifiers(i, _tireDmgMods);
+      const effRadius = wc.radius * _tireDmgMods.radiusScale;
       wheel.tireModel.computeForces(
         normalForce,
         vLong,
         vLat,
         wheel.omega,
-        wc.radius,
-        this.config.tireLongGrip,
-        this.config.tireLatGrip,
+        effRadius,
+        this.config.tireLongGrip * _tireDmgMods.gripScale,
+        this.config.tireLatGrip * _tireDmgMods.gripScale,
         wheel.surface,
         wheel.forces,
         holdStatic,
@@ -643,6 +679,14 @@ export class Vehicle {
         wheel.compaction,
         wetness,
       );
+
+      // Punctured / blown-out tire extra rolling resistance (smoothly ramped to 0 at standstill)
+      if (_tireDmgMods.extraRollingResistance > 0 && Math.abs(vLong) > 0.001) {
+        const rrExtra =
+          -Math.sign(vLong) * normalForce * _tireDmgMods.extraRollingResistance * Math.min(1, Math.abs(vLong) * 12.0);
+        wheel.forces.fx += rrExtra;
+        wheel.forces.rollingResistanceForce += Math.abs(rrExtra);
+      }
 
       // Shallow-water and deep-mud viscous drag on submerged wheels
       let viscousDragX = 0;
@@ -801,15 +845,23 @@ export class Vehicle {
     const vibAmp = (0.002 + this.throttle * 0.003) * (1 - Math.min(0.6, this.getSpeedMs() * 0.05));
     this.visual.chassisGroup.position.y = Math.sin(elapsedSec * (32 + rpmFrac * 42)) * vibAmp;
 
-    // Update headlights & emission
-    this.visual.headlightMat.emissiveIntensity = this.headlightsOn ? 3.2 : 0.75;
-    for (const spot of this.visual.headlights) {
-      spot.intensity = this.headlightsOn ? 160 : 0;
-    }
-
-    // Update brake & reverse lights
-    this.visual.brakeLightMat.emissiveIntensity = this.brake > 0.08 || this.handbrake ? 3.2 : 0.45;
+    // Update headlights & taillights (respecting independent cracked/dead bulb states)
+    const brakingNow = this.brake > 0.08 || this.handbrake;
+    updateDamagedLightOutputs(this.visual, this.damage, this.headlightsOn, brakingNow, elapsedSec);
     this.visual.reverseLightMat.emissiveIntensity = this.drivetrain.transmission.gear === -1 ? 2.4 : 0.04;
+
+    // Event-driven visual damage sync (only re-runs when damage changes or a blown-out tire wobbles)
+    let anyBlown = false;
+    for (let i = 0; i < this.damage.wheels.length; i++) {
+      if (this.damage.wheels[i].blownOut) {
+        anyBlown = true;
+        break;
+      }
+    }
+    if (this.damage.visualDirty || anyBlown) {
+      applyVisualDamageToRig(this.visual, this.damage, elapsedSec);
+      this.damage.visualDirty = false;
+    }
 
     // Subtle amber corner turn indicators blink on strong steering inputs
     const blinkOn = Math.floor(elapsedSec * 2.6) % 2 === 0;

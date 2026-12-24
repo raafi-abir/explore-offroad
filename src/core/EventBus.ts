@@ -7,7 +7,17 @@ export type EventMap = {
   vehicleChanged: { vehicleId: string };
   environmentChanged: { environmentId: string };
   cameraChanged: { mode: string };
-  impact: { intensity: number; point: { x: number; y: number; z: number }; material: string };
+  impact: {
+    intensity: number;
+    point: { x: number; y: number; z: number };
+    material: string;
+    deltaSpeed?: number;
+    impulseNs?: number;
+    localDir?: { x: number; y: number; z: number };
+    localPos?: { x: number; y: number; z: number };
+  };
+  vehicleDamaged: { hitZone: string; severity: number; newlyDamagedParts: string[]; isMetal: boolean; point: { x: number; y: number; z: number } };
+  vehicleRepaired: { vehicleId: string };
   gearShift: { from: number; to: number };
   checkpointReached: { index: number; total: number; missionId: string };
   missionStarted: { missionId: string };

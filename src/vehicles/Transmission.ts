@@ -79,6 +79,9 @@ export class Transmission {
     avgDrivenWheelOmega: number,
     vehicleForwardSpeed: number,
     mode: TransmissionMode,
+    engineTorqueScale = 1,
+    drivetrainEffScale = 1,
+    engineHeatOffsetC = 0,
   ): { driveTorqueNm: number; engineBrakeTorqueNm: number; shifted: { from: number; to: number } | null } {
     let shifted: { from: number; to: number } | null = null;
     if (this.shiftTimer > 0) {
@@ -103,8 +106,8 @@ export class Transmission {
     const rpmLerp = 1 - Math.exp(-10 * dt);
     this.rpm += (targetRpm - this.rpm) * rpmLerp;
 
-    // Simulated coolant temperature responding gently to engine load
-    const targetTemp = 83 + (throttle * 14) + ((this.rpm / this.config.maxRpm) * 11);
+    // Simulated coolant temperature responding gently to engine load & radiator/engine damage
+    const targetTemp = 83 + (throttle * 14) + ((this.rpm / this.config.maxRpm) * 11) + engineHeatOffsetC;
     this.engineTempC += (targetTemp - this.engineTempC) * Math.min(1, dt * 0.08);
 
     // Automatic transmission shifting logic
@@ -134,7 +137,7 @@ export class Transmission {
       const limiter = this.rpm > this.config.maxRpm * 0.96
         ? Math.max(0.15, 1 - (this.rpm - this.config.maxRpm * 0.96) / (this.config.maxRpm * 0.05))
         : 1;
-      driveTorqueNm = baseTorque * throttle * limiter * totalRatio * this.config.drivetrainEfficiency;
+      driveTorqueNm = baseTorque * throttle * limiter * totalRatio * this.config.drivetrainEfficiency * engineTorqueScale * drivetrainEffScale;
     }
 
     // Passive engine braking: non-negative resistive torque magnitude that resists coasting at speed

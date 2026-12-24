@@ -95,36 +95,53 @@ export class TireAudio {
     this.splashGain.gain.setTargetAtTime(waterVol, now, 0.08);
   }
 
-  playImpact(intensity: number, volume: number): void {
+  playImpact(intensity: number, volume: number, material = 'rock', isDamaging = false): void {
     const now = this.ctx.currentTime;
     const clamped = Math.max(0.08, Math.min(1, intensity));
+    const isMetal = material === 'rock' || material === 'metal' || material === 'terrain';
 
     // Low suspension/chassis thump
     const thump = this.ctx.createOscillator();
     const tGain = this.ctx.createGain();
     thump.type = 'sine';
-    thump.frequency.setValueAtTime(110 + clamped * 45, now);
-    thump.frequency.exponentialRampToValueAtTime(34, now + 0.16);
-    tGain.gain.setValueAtTime(clamped * 0.38 * volume, now);
-    tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
+    thump.frequency.setValueAtTime(105 + clamped * 52, now);
+    thump.frequency.exponentialRampToValueAtTime(30, now + 0.19);
+    tGain.gain.setValueAtTime(clamped * (isDamaging ? 0.44 : 0.34) * volume, now);
+    tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
     thump.connect(tGain);
     tGain.connect(this.output);
     thump.start(now);
-    thump.stop(now + 0.22);
+    thump.stop(now + 0.24);
 
-    // Metallic/gravel crunch burst
+    // Material-aware crunch / scrape burst (reuses noiseBuffer)
     const src = this.ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
     const filter = this.ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = 800 + clamped * 900;
+    filter.type = isMetal ? 'bandpass' : 'lowpass';
+    filter.frequency.value = isMetal ? 1100 + clamped * 1400 : 620 + clamped * 600;
+    filter.Q.value = isMetal ? 1.4 : 0.7;
     const g = this.ctx.createGain();
-    g.gain.setValueAtTime(clamped * 0.22 * volume, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+    g.gain.setValueAtTime(clamped * (isDamaging ? 0.28 : 0.19) * volume, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + (isDamaging ? 0.22 : 0.14));
     src.connect(filter);
     filter.connect(g);
     g.connect(this.output);
     src.start(now);
-    src.stop(now + 0.15);
+    src.stop(now + (isDamaging ? 0.24 : 0.15));
+
+    // Sharp metallic clang overtone on damaging rock/metal hits
+    if (isDamaging && isMetal && clamped > 0.22) {
+      const clang = this.ctx.createOscillator();
+      const cGain = this.ctx.createGain();
+      clang.type = 'triangle';
+      clang.frequency.setValueAtTime(340 + clamped * 180, now);
+      clang.frequency.exponentialRampToValueAtTime(140, now + 0.14);
+      cGain.gain.setValueAtTime(clamped * 0.16 * volume, now);
+      cGain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+      clang.connect(cGain);
+      cGain.connect(this.output);
+      clang.start(now);
+      clang.stop(now + 0.17);
+    }
   }
 }

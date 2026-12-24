@@ -41,6 +41,9 @@ export class Drivetrain {
     wheelOmegas: number[],
     vehicleForwardSpeed: number,
     mode: TransmissionMode,
+    engineTorqueScale = 1,
+    drivetrainEffScale = 1,
+    engineHeatOffsetC = 0,
   ): { torques: number[]; engineBrakeTorques: number[]; shifted: { from: number; to: number } | null } {
     const wheels = this.config.wheels;
     const torques = new Array<number>(wheels.length).fill(0);
@@ -62,6 +65,9 @@ export class Drivetrain {
       avgOmega,
       vehicleForwardSpeed,
       mode,
+      engineTorqueScale,
+      drivetrainEffScale,
+      engineHeatOffsetC,
     );
 
     const axleCount = this.axleDiffs.length;

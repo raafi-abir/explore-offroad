@@ -25,6 +25,8 @@ import { Vehicle } from '../vehicles/Vehicle';
 import { VehicleController } from '../vehicles/VehicleController';
 import { VEHICLE_CONFIGS } from '../vehicles/VehicleConfig';
 import { VehicleFactory } from '../vehicles/VehicleFactory';
+import { VehicleDamage, type DamageSnapshot } from '../vehicles/VehicleDamage';
+import { applyVisualDamageToRig } from '../vehicles/VehicleDamageVisuals';
 import { AudioManager } from '../audio/AudioManager';
 import { CameraManager } from '../camera/CameraManager';
 import { InputManager } from '../controls/InputManager';
@@ -77,6 +79,7 @@ export class Game {
   private garageStageOrigin = new THREE.Vector3(0, -140, 0);
   private vehicleCustDirty = false;
   private manualHeadlights: boolean | null = null;
+  private damageSnapshots: Partial<Record<VehicleId, DamageSnapshot>> = {};
 
   private mainMenu!: MainMenu;
   private garageUI!: Garage;
@@ -252,7 +255,14 @@ export class Game {
       this.garagePreviewMesh = null;
     }
     const cfg = VEHICLE_CONFIGS[vehicleId];
-    const rig = VehicleFactory.build(cfg, false, this.state.customizations[vehicleId]);
+    const cust = this.state.customizations[vehicleId];
+    const rig = VehicleFactory.build(cfg, false, cust);
+    const snap = this.damageSnapshots[vehicleId];
+    if (snap && snap.overallCondition < 0.999) {
+      const tmpDmg = new VehicleDamage(cfg, cust?.bumperStyle ?? 'standard');
+      tmpDmg.loadSnapshot(snap);
+      applyVisualDamageToRig(rig, tmpDmg, 0);
+    }
     // Ground tires cleanly on the turntable surface
     const restY = cfg.wheels[0].radius + cfg.wheels[0].restLength * 0.65 - cfg.wheels[0].localY;
     rig.root.position.set(0, restY, 0);
@@ -298,6 +308,9 @@ export class Game {
           this.vehicleCustDirty = true;
         }
         this.progression.persist();
+      },
+      onRepairVehicle: (id) => {
+        this.repairVehicle(id);
       },
       onConfirmAndDrive: (id) => {
         this.state.vehicleId = id;
@@ -410,11 +423,57 @@ export class Game {
       this.hud.showToast(this.state.settings.showPerfOverlay ? 'Diagnostics ON' : 'Diagnostics OFF');
     };
 
-    this.events.on('impact', ({ intensity, point, material }) => {
+    this.events.on('impact', ({ intensity, point, material, deltaSpeed, impulseNs, localDir, localPos }) => {
       this.cameraManager.addShake(intensity);
-      this.audio.playImpact(intensity, this.state.settings.audio.effectsVolume);
+      let isDamaging = false;
+      let isMetal = material === 'rock' || material === 'metal';
+
+      if (this.vehicle && deltaSpeed !== undefined && localDir && localPos) {
+        const dmgRes = this.vehicle.damage.applyImpact({
+          deltaSpeed,
+          impulseNs: impulseNs ?? this.vehicle.config.massKg * deltaSpeed,
+          localDirX: localDir.x,
+          localDirY: localDir.y,
+          localDirZ: localDir.z,
+          localPosX: localPos.x,
+          localPosY: localPos.y,
+          localPosZ: localPos.z,
+          material,
+          worldPointX: point.x,
+          worldPointY: point.y,
+          worldPointZ: point.z,
+        });
+        isDamaging = dmgRes.applied;
+        isMetal = dmgRes.isMetalImpact;
+        if (dmgRes.applied) {
+          this.damageSnapshots[this.state.vehicleId] = this.vehicle.damage.toSnapshot();
+          this.events.emit('vehicleDamaged', {
+            hitZone: dmgRes.hitZone,
+            severity: dmgRes.severity,
+            newlyDamagedParts: dmgRes.newlyDamagedParts,
+            isMetal: dmgRes.isMetalImpact,
+            point,
+          });
+          const critical = dmgRes.newlyDamagedParts.find(
+            (p) => p.endsWith('_blowout') || p.endsWith('_puncture') || p === 'engine' || p === 'steering' || p === 'drivetrain',
+          );
+          if (critical) {
+            const label = critical.endsWith('_blowout')
+              ? `Tire blowout (${critical.replace('_blowout', '')})`
+              : critical.endsWith('_puncture')
+                ? `Tire punctured (${critical.replace('_puncture', '')})`
+                : `${critical.charAt(0).toUpperCase()}${critical.slice(1)} damaged`;
+            this.hud.showToast(label);
+          }
+        }
+      }
+
+      this.audio.playImpact(intensity, this.state.settings.audio.effectsVolume, material, isDamaging);
       const col = material === 'wood' ? 0x6b4f35 : 0x9c8b76;
       this.weather.emitBurst(point.x, point.y, point.z, col, Math.floor(4 + intensity * 8), 3.2);
+      if (isDamaging && isMetal) {
+        this.weather.emitSparks(point.x, point.y, point.z, Math.floor(6 + intensity * 12), 5.6);
+      }
     });
 
     this.events.on('gearShift', () => {
@@ -454,10 +513,17 @@ export class Game {
     this.sceneManager.missionGroup.visible = !inGarage;
 
     if (inGarage) {
+      this.saveActiveDamageSnapshot();
       this.lighting.setGarageMode(true, this.renderer.instance);
       this.state.garagePreviewVehicleId = this.state.vehicleId;
       this.showGaragePreview(this.state.vehicleId);
-      this.garageUI.open(this.state.vehicleId, this.state.vehicleId, this.state.customizations);
+      this.garageUI.open(
+        this.state.vehicleId,
+        this.state.vehicleId,
+        this.state.customizations,
+        this.damageSnapshots,
+        this.state.credits,
+      );
     } else {
       if (this.vehicleCustDirty) {
         this.vehicleCustDirty = false;
@@ -507,8 +573,77 @@ export class Game {
     this.mainMenu?.setEnvironment(envId);
   }
 
+  private saveActiveDamageSnapshot(): void {
+    if (!this.vehicle) return;
+    if (this.vehicle.damage.hasAnyDamage()) {
+      this.damageSnapshots[this.state.vehicleId] = this.vehicle.damage.toSnapshot();
+    } else {
+      delete this.damageSnapshots[this.state.vehicleId];
+    }
+  }
+
+  private repairVehicle(id: VehicleId): void {
+    const cfg = VEHICLE_CONFIGS[id];
+    const cust = this.state.customizations[id];
+    const existingSnap = this.damageSnapshots[id];
+    let cost = 0;
+
+    if (id === this.state.vehicleId && this.vehicle) {
+      cost = this.vehicle.damage.getRepairCost();
+    } else if (existingSnap) {
+      const tmp = new VehicleDamage(cfg, cust?.bumperStyle ?? 'standard');
+      tmp.loadSnapshot(existingSnap);
+      cost = tmp.getRepairCost();
+    }
+
+    if (cost <= 0 && (!existingSnap || existingSnap.overallCondition >= 0.999)) {
+      return;
+    }
+
+    const paid = this.state.credits >= cost;
+    if (paid && cost > 0) {
+      this.state.credits -= cost;
+      this.progression.persist();
+    }
+
+    delete this.damageSnapshots[id];
+    if (id === this.state.vehicleId && this.vehicle) {
+      this.vehicle.repair();
+    }
+
+    this.showGaragePreview(id);
+    this.garageUI.updateCondition(this.damageSnapshots, this.state.credits);
+    this.events.emit('vehicleRepaired', { vehicleId: id });
+    this.hud.showToast(paid && cost > 0 ? `${cfg.name} repaired (-${cost} CR)` : `${cfg.name} field-repaired`);
+  }
+
+  private getDamageWarnings(vehicle: Vehicle): string[] {
+    const warnings: string[] = [];
+    const dmg = vehicle.damage;
+    if (dmg.mechanical.engine < 0.72) warnings.push('ENG');
+    if (dmg.mechanical.transmission < 0.72 || dmg.mechanical.drivetrain < 0.72) warnings.push('TRN');
+    if (dmg.mechanical.steering < 0.72 || Math.abs(dmg.mechanical.steeringBiasRad) > 0.03) warnings.push('STR');
+    let suspWarn = false;
+    for (const w of dmg.wheels) {
+      if (w.blownOut) warnings.push(`${w.id} BLOWN`);
+      else if (w.punctured) warnings.push(`${w.id} FLAT`);
+      if (w.suspensionHealth < 0.65) suspWarn = true;
+    }
+    if (suspWarn) warnings.push('SUS');
+    if (
+      dmg.body.headlightLeft < 0.5 ||
+      dmg.body.headlightRight < 0.5 ||
+      dmg.body.taillightLeft < 0.5 ||
+      dmg.body.taillightRight < 0.5
+    ) {
+      warnings.push('LGT');
+    }
+    return warnings;
+  }
+
   private spawnVehicle(vehicleId: VehicleId): void {
     if (this.vehicle) {
+      this.saveActiveDamageSnapshot();
       this.sceneManager.vehicleGroup.remove(this.vehicle.group);
       this.sceneManager.disposeObject(this.vehicle.group);
       this.vehicle.dispose();
@@ -528,6 +663,11 @@ export class Game {
       this.state.customizations[vehicleId],
       this.world.deformation,
     );
+    const snap = this.damageSnapshots[vehicleId];
+    if (snap && snap.overallCondition < 0.999) {
+      this.vehicle.damage.loadSnapshot(snap);
+      applyVisualDamageToRig(this.vehicle.visual, this.vehicle.damage, this.elapsedSec);
+    }
     this.vehicle.onGearShift = (from, to) => this.events.emit('gearShift', { from, to });
     this.vehicle.onRolloverChanged = (rolled) => {
       if (rolled && this.missions.activeMission?.noRolloverRequired && this.state.screen === 'playing') {
@@ -648,10 +788,27 @@ export class Game {
       this.vehicle.stepPhysics(dt, this.state.settings.transmission);
       this.physics.step();
 
-      // Impact detection for audio & camera shake
+      // Impact detection for deterministic vehicle damage, audio, sparks & camera shake
       const lv = this.vehicle.body.linvel();
       const p = this.vehicle.body.translation();
-      this.collisions.sampleVehicleVelocity(lv.x, lv.y, lv.z, p, this.elapsedSec);
+      const q = this.vehicle.body.rotation();
+      const grounded = this.vehicle.wheels.find((w) => w.grounded);
+      const impactMat = this.vehicle.underbodyContact
+        ? 'rock'
+        : grounded
+          ? grounded.surface.type
+          : 'rock';
+      this.collisions.sampleVehicleVelocity(
+        lv.x,
+        lv.y,
+        lv.z,
+        p,
+        this.elapsedSec,
+        impactMat,
+        q,
+        this.vehicle.config.massKg,
+        this.vehicle.config.chassisHalfExtents,
+      );
     } else if (this.state.screen === 'title') {
       // Gently hold parked vehicle on ground so suspension sits naturally in title scene
       this.vehicle.applyControls(0, 0.35, 0, true);
@@ -829,6 +986,8 @@ export class Game {
             deformCollChunks: this.world.terrainCollision.deformedCollisionChunks,
             deformCollMs: this.world.terrainCollision.lastRebuildMs,
             deformCollRebuilds: this.world.terrainCollision.totalRebuilds,
+            damageImpacts: this.vehicle.damage.totalImpacts,
+            damageCalcMs: this.vehicle.damage.lastCalcMs,
             resolution: `${dom.width}×${dom.height}`,
           };
           this.state.telemetry = {
@@ -849,6 +1008,8 @@ export class Game {
             mudLevel: this.vehicle.mudLevel,
             underbodyContact: this.vehicle.underbodyContact,
             underbodyDragN: this.vehicle.underbodyDragN,
+            damageOverall: this.vehicle.damage.getOverallCondition(),
+            damageWarnings: this.getDamageWarnings(this.vehicle),
             wheels: this.vehicle.getWheelTelemetry(),
           };
           this.hud.update(this.state, 0.04);

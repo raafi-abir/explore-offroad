@@ -80,8 +80,8 @@ export class AudioManager {
     this.engine?.triggerGearShift();
   }
 
-  playImpact(intensity: number, effectsVolume: number): void {
-    this.tire?.playImpact(intensity, effectsVolume);
+  playImpact(intensity: number, effectsVolume: number, material = 'rock', isDamaging = false): void {
+    this.tire?.playImpact(intensity, effectsVolume, material, isDamaging);
   }
 
   playCheckpoint(): void {

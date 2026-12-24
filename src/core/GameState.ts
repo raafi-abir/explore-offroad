@@ -39,6 +39,8 @@ export interface VehicleTelemetry {
   mudLevel: number; // 0..1 visual mud buildup
   underbodyContact: boolean;
   underbodyDragN: number;
+  damageOverall: number; // 0..1
+  damageWarnings: string[];
   wheels: WheelTelemetry[];
 }
 
@@ -69,6 +71,8 @@ export interface PerfStats {
   deformCollChunks: number;
   deformCollMs: number;
   deformCollRebuilds: number;
+  damageImpacts: number;
+  damageCalcMs: number;
   resolution: string;
 }
 
@@ -137,6 +141,8 @@ export function createInitialGameState(): GameState {
       mudLevel: 0,
       underbodyContact: false,
       underbodyDragN: 0,
+      damageOverall: 1,
+      damageWarnings: [],
       wheels: [],
     },
     mission: {
@@ -163,6 +169,8 @@ export function createInitialGameState(): GameState {
       deformCollChunks: 0,
       deformCollMs: 0,
       deformCollRebuilds: 0,
+      damageImpacts: 0,
+      damageCalcMs: 0,
       resolution: '1280×720',
     },
     fps: 60,

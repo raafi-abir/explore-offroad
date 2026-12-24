@@ -47,6 +47,7 @@ export class HUD {
   private telemetryEl: HTMLElement;
   private wheelBarsEl: HTMLElement;
   private perfEl: HTMLElement;
+  private damageEl: HTMLElement;
   private rolloverBanner: HTMLElement;
   private toastEl: HTMLElement;
   private toastTimer = 0;
@@ -73,6 +74,8 @@ export class HUD {
 
           <!-- Optional Performance Diagnostics Overlay (F3 or Settings) -->
           <div id="hud-perf" class="sim-surface rounded-md px-3 py-2 font-mono-num text-[10px] leading-snug text-[#f2f0ec]/80 w-[210px]" style="display:none"></div>
+          <!-- Conditional Vehicle Damage Warning Strip (hidden when undamaged) -->
+          <div id="hud-damage" class="sim-surface rounded-md px-3 py-1.5 font-mono-num text-[10px] font-semibold text-[#fca5a5] w-fit" style="display:none"></div>
         </div>
 
         <div class="flex items-center gap-1.5 flex-wrap justify-end pointer-events-auto">
@@ -173,6 +176,7 @@ export class HUD {
     this.telemetryEl = this.el.querySelector('#hud-telemetry')!;
     this.wheelBarsEl = this.el.querySelector('#hud-wheels')!;
     this.perfEl = this.el.querySelector('#hud-perf')!;
+    this.damageEl = this.el.querySelector('#hud-damage')!;
     this.rolloverBanner = this.el.querySelector('#hud-rollover')!;
     this.toastEl = this.el.querySelector('#hud-toast')!;
 
@@ -269,6 +273,14 @@ export class HUD {
       this.wheelBarsEl.innerHTML = html;
     }
 
+    // Damage warning indicator strip (only visible when any component warns)
+    if (t.damageWarnings && t.damageWarnings.length > 0) {
+      this.damageEl.style.display = 'block';
+      this.damageEl.textContent = `DMG ${Math.round(t.damageOverall * 100)}% · ${t.damageWarnings.join(' · ')}`;
+    } else {
+      this.damageEl.style.display = 'none';
+    }
+
     // Performance diagnostics overlay
     this.perfEl.style.display = state.settings.showPerfOverlay ? 'block' : 'none';
     if (state.settings.showPerfOverlay) {
@@ -282,6 +294,7 @@ export class HUD {
         <div class="flex justify-between"><span>Deform</span><span>${p.deformChunks} ch / ${p.deformMs.toFixed(2)} ms</span></div>
         <div class="flex justify-between"><span>Coll</span><span>${p.deformCollChunks} ch / ${p.deformCollMs.toFixed(2)} ms (#${p.deformCollRebuilds})</span></div>
         <div class="flex justify-between"><span>Belly</span><span>${t.underbodyContact ? `Hit (${Math.round(t.underbodyDragN)} N)` : 'Clear'}</span></div>
+        <div class="flex justify-between"><span>Dmg</span><span>${p.damageImpacts} hits / ${p.damageCalcMs.toFixed(2)} ms</span></div>
         <div class="flex justify-between"><span>Res</span><span>${p.resolution}</span></div>
       `;
     }

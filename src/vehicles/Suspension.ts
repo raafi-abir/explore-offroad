@@ -37,7 +37,15 @@ export class Suspension {
     this.springLength = this.restLength;
   }
 
-  update(hit: boolean, rayDistance: number, wheelRadius: number, dt: number): SuspensionResult {
+  update(
+    hit: boolean,
+    rayDistance: number,
+    wheelRadius: number,
+    dt: number,
+    stiffnessScale = 1,
+    dampingScale = 1,
+    sagMeters = 0,
+  ): SuspensionResult {
     this.prevCompression = this.compression;
 
     if (!hit) {
@@ -56,7 +64,7 @@ export class Suspension {
       };
     }
 
-    const rawLength = rayDistance - wheelRadius;
+    const rawLength = rayDistance - wheelRadius - sagMeters;
     const minLength = Math.max(0.08, this.restLength - this.maxCompression);
     const maxLength = this.restLength + this.maxExtension;
     const clampedLength = Math.max(minLength, Math.min(maxLength, rawLength));
@@ -68,14 +76,15 @@ export class Suspension {
     const rawVel = (this.compression - this.prevCompression) / Math.max(dt, 1e-4);
     this.velocity = this.velocity * 0.35 + rawVel * 0.65;
 
-    const damping = this.velocity >= 0 ? this.bumpDamping : this.reboundDamping;
-    let f = this.stiffness * this.compression + damping * this.velocity;
+    const effStiff = this.stiffness * stiffnessScale;
+    const damping = (this.velocity >= 0 ? this.bumpDamping : this.reboundDamping) * dampingScale;
+    let f = effStiff * this.compression + damping * this.velocity;
 
     // Bump-stop progressive stiffness when near full compression
     const ratio = this.compression / Math.max(0.05, this.maxCompression);
     if (ratio > 0.85) {
       const bump = (ratio - 0.85) / 0.15;
-      f += this.stiffness * 0.65 * bump * bump * this.compression;
+      f += effStiff * 0.65 * bump * bump * this.compression;
     }
 
     // Limit extreme force spikes on hard landings
