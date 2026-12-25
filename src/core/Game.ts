@@ -79,6 +79,7 @@ export class Game {
   private garageStageOrigin = new THREE.Vector3(0, -140, 0);
   private vehicleCustDirty = false;
   private manualHeadlights: boolean | null = null;
+  private prevEngineStalled = false;
   private damageSnapshots: Partial<Record<VehicleId, DamageSnapshot>> = {};
 
   private mainMenu!: MainMenu;
@@ -638,6 +639,10 @@ export class Game {
     ) {
       warnings.push('LGT');
     }
+    if (dmg.mechanical.electrical < 0.72) warnings.push('ELEC');
+    if (vehicle.waterState.engineStalled) warnings.push('STALL');
+    else if (vehicle.waterState.engineExposure > 0.35 || vehicle.waterState.intakeDepth > 0) warnings.push('FLOOD');
+    else if (vehicle.waterState.submergedFraction > 0.16) warnings.push('WADE');
     return warnings;
   }
 
@@ -662,7 +667,9 @@ export class Game {
       spawn.yaw,
       this.state.customizations[vehicleId],
       this.world.deformation,
+      this.world.waterVolume,
     );
+    this.prevEngineStalled = false;
     const snap = this.damageSnapshots[vehicleId];
     if (snap && snap.overallCondition < 0.999) {
       this.vehicle.damage.loadSnapshot(snap);
@@ -875,6 +882,19 @@ export class Game {
       this.lighting.trackTarget(_vPos);
 
       const speedMs = this.vehicle.getSpeedMs();
+      this.world.setVehicleWaterWake(
+        _vPos.x,
+        _vPos.z,
+        speedMs,
+        this.vehicle.waterState.submergedFraction,
+        this.vehicle.waterState.turbidity,
+      );
+      if (this.vehicle.waterState.engineStalled && !this.prevEngineStalled && this.state.screen === 'playing') {
+        this.prevEngineStalled = true;
+        this.hud.showToast('Engine flooded — recover & repair in Garage');
+      } else if (!this.vehicle.waterState.engineStalled) {
+        this.prevEngineStalled = false;
+      }
 
       if (this.state.screen === 'title') {
         this.cameraManager.updateTitleShowcase(frameDt, _vPos, (x, z) => this.world.getHeightAt(x, z));
@@ -1008,6 +1028,14 @@ export class Game {
             mudLevel: this.vehicle.mudLevel,
             underbodyContact: this.vehicle.underbodyContact,
             underbodyDragN: this.vehicle.underbodyDragN,
+            waterDepth: this.vehicle.waterState.maxDepth,
+            waterSubmerged: this.vehicle.waterState.submergedFraction,
+            engineFlood: this.vehicle.waterState.engineExposure,
+            engineStalled: this.vehicle.waterState.engineStalled,
+            electricalHealth: this.vehicle.damage.mechanical.electrical,
+            buoyancyForceN: this.vehicle.waterState.totalBuoyancyN,
+            waterDragN: this.vehicle.waterState.totalDragN,
+            waterFlowSpeed: this.vehicle.waterState.flowSpeed,
             damageOverall: this.vehicle.damage.getOverallCondition(),
             damageWarnings: this.getDamageWarnings(this.vehicle),
             wheels: this.vehicle.getWheelTelemetry(),

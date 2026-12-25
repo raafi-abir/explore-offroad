@@ -10,6 +10,7 @@ import { TerrainDeformationRenderer } from './TerrainDeformationRenderer';
 import { TerrainCollisionManager } from './TerrainCollisionManager';
 import { VegetationManager } from './VegetationManager';
 import { WaterSystem } from './WaterSystem';
+import { WaterVolume } from '../physics/WaterVolume';
 import { ENVIRONMENTS } from './EnvironmentManager';
 import { Materials } from '../rendering/Materials';
 import type { PhysicsWorld } from '../physics/PhysicsWorld';
@@ -26,6 +27,7 @@ export class WorldManager {
   public readonly deformation: TerrainDeformationField;
   public readonly deformationRenderer: TerrainDeformationRenderer;
   public readonly terrainCollision: TerrainCollisionManager;
+  public readonly waterVolume = new WaterVolume();
   private builtTerrain: BuiltTerrain | null = null;
   private vegetation = new VegetationManager();
   private water: WaterSystem;
@@ -78,7 +80,14 @@ export class WorldManager {
     this.sceneManager.worldGroup.add(this.deformationRenderer.group);
     this.terrainCollision.buildAll((x, z) => this.generator.getHeightAt(x, z));
 
-    // Water system
+    // Water system (synchronized physics volume + GLSL surface)
+    this.waterVolume.configure({
+      baseLevel: this.generator.waterLevel,
+      enabled: info.hasWater,
+      hasRiverFlow: envId === 'wilderness' && info.hasWater,
+      waveScale: 1.0,
+      turbidity: envId === 'wilderness' ? 0.34 : 0.12,
+    });
     this.water.setLevel(this.generator.waterLevel, info.hasWater);
     this.sceneManager.worldGroup.add(this.water.mesh);
 
@@ -197,7 +206,12 @@ export class WorldManager {
     this.terrainCollision.update(frameDt, 1);
   }
 
+  setVehicleWaterWake(x: number, z: number, speedMs: number, submerged: number, turbidity: number): void {
+    this.water.setVehicleWake(x, z, speedMs, submerged, turbidity);
+  }
+
   update(elapsedSec: number): void {
+    this.waterVolume.setTime(elapsedSec);
     this.water.update(elapsedSec);
   }
 

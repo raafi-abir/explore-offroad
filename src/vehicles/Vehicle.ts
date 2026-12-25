@@ -6,6 +6,12 @@ import type { VehicleConfig } from './VehicleConfig';
 import { VehicleFactory, type VehicleVisualRig } from './VehicleFactory';
 import { VehicleDamage, type SuspensionDamageModifiers, type TireDamageModifiers } from './VehicleDamage';
 import { applyVisualDamageToRig, updateDamagedLightOutputs } from './VehicleDamageVisuals';
+import { VehicleWaterState } from './VehicleWaterPhysics';
+import {
+  computeWheelSubmergedFraction,
+  createWaterSample,
+  WaterVolume,
+} from '../physics/WaterVolume';
 import type { PhysicsWorld, RayHitResult } from '../physics/PhysicsWorld';
 import type { SurfaceManager } from '../physics/SurfaceManager';
 import type { TerrainDeformationField, SoilSample } from '../world/TerrainDeformationField';
@@ -54,6 +60,7 @@ const _soilSample: SoilSample = { heightOffset: 0, rutDepth: 0, compaction: 0 };
 const _tireDmgMods: TireDamageModifiers = { gripScale: 1, extraRollingResistance: 0, radiusScale: 1, wobbleAmp: 0 };
 const _suspDmgMods: SuspensionDamageModifiers = { stiffnessScale: 1, dampingScale: 1, sagMeters: 0 };
 const _probeWorld = new THREE.Vector3();
+const _wheelWaterSample = createWaterSample();
 
 interface UnderbodyProbe {
   x: number;
@@ -75,6 +82,8 @@ export class Vehicle {
   public readonly drivetrain: Drivetrain;
   public readonly visual: VehicleVisualRig;
   public readonly damage: VehicleDamage;
+  public readonly waterState: VehicleWaterState;
+  private readonly waterVolume: WaterVolume;
 
   public throttle = 0;
   public brake = 0;
@@ -114,9 +123,12 @@ export class Vehicle {
     spawnYaw = 0,
     customization?: VehicleCustomization,
     private readonly terrainDeformation?: TerrainDeformationField,
+    waterVolume?: WaterVolume,
   ) {
     this.spawnPos.set(spawnX, spawnY, spawnZ);
     this.spawnYaw = spawnYaw;
+    this.waterState = new VehicleWaterState(config);
+    this.waterVolume = waterVolume ?? new WaterVolume(surfaces.getWaterLevel(), surfaces.getWaterLevel() > -100);
 
     const R = physics.RAPIER;
     const initQ = new THREE.Quaternion().setFromAxisAngle(_upAxis, spawnYaw);
@@ -236,6 +248,7 @@ export class Vehicle {
 
   repair(): void {
     this.damage.repairAll();
+    this.waterState.reset();
     applyVisualDamageToRig(this.visual, this.damage, 0);
     this.damage.visualDirty = false;
   }
@@ -348,7 +361,7 @@ export class Vehicle {
       this.wheelOmegas[i] = this.wheels[i].omega;
     }
     const forwardSpeed = _linVel.dot(_chassisFwd);
-    const engineTorqueScale = this.damage.getEngineTorqueScale();
+    const engineTorqueScale = this.damage.getEngineTorqueScale() * this.waterState.getEngineFloodTorqueScale();
     const drivetrainEffScale = this.damage.getDrivetrainEfficiencyScale();
     const engineHeatOffsetC = this.damage.getEngineHeatOffsetC();
     const { torques: driveTorques, engineBrakeTorques, shifted } = this.drivetrain.computeWheelTorques(
@@ -367,7 +380,6 @@ export class Vehicle {
 
     // Phase 1: Raycast & update spring-damper compression for every wheel
     _rayDir.copy(_chassisUp).negate();
-    const waterLevel = this.surfaces.getWaterLevel();
     const wetness = this.surfaces.getWetness();
     const com = this.body.worldCom();
 
@@ -475,14 +487,32 @@ export class Vehicle {
       wheel.worldCenter.y = _rayOrigin.y + _rayDir.y * suspRes.springLength;
       wheel.worldCenter.z = _rayOrigin.z + _rayDir.z * suspRes.springLength;
 
-      // Check shallow water immersion per wheel
-      const wheelBottomY = wheel.worldCenter.y - wc.radius;
-      if (wheelBottomY < waterLevel) {
-        wheel.inWater = true;
-        wheel.waterDepth = Math.min(wc.radius * 2.2, waterLevel - wheelBottomY);
+      // Independent per-wheel water immersion detection via WaterVolume (partial & full submersion)
+      this.waterVolume.sampleAt(wheel.worldCenter.x, wheel.worldCenter.y - wc.radius, wheel.worldCenter.z, _wheelWaterSample);
+      if (_wheelWaterSample.surfaceY > -900) {
+        const subFrac = computeWheelSubmergedFraction(wheel.worldCenter.y, wc.radius, _wheelWaterSample.surfaceY);
+        if (subFrac > 0.001) {
+          wheel.inWater = true;
+          wheel.waterSubmergedFraction = subFrac;
+          wheel.waterDepth = Math.max(0, _wheelWaterSample.surfaceY - (wheel.worldCenter.y - wc.radius));
+          wheel.waterFlowX = _wheelWaterSample.flowX;
+          wheel.waterFlowZ = _wheelWaterSample.flowZ;
+          wheel.waterTurbidity = _wheelWaterSample.turbidity;
+        } else {
+          wheel.inWater = false;
+          wheel.waterSubmergedFraction = 0;
+          wheel.waterDepth = 0;
+          wheel.waterFlowX = 0;
+          wheel.waterFlowZ = 0;
+          wheel.waterTurbidity = 0;
+        }
       } else {
         wheel.inWater = false;
+        wheel.waterSubmergedFraction = 0;
         wheel.waterDepth = 0;
+        wheel.waterFlowX = 0;
+        wheel.waterFlowZ = 0;
+        wheel.waterTurbidity = 0;
       }
 
       if (validHit) {
@@ -688,15 +718,30 @@ export class Vehicle {
         wheel.forces.rollingResistanceForce += Math.abs(rrExtra);
       }
 
-      // Shallow-water and deep-mud viscous drag on submerged wheels
+      // Submerged wheel hydrodynamic drag (ZERO drag on dry wheels!) and wet-bed traction scaling
       let viscousDragX = 0;
       let viscousDragZ = 0;
-      if (wheel.inWater) {
-        const depthFactor = Math.min(1.2, wheel.waterDepth / (wc.radius * 1.4));
-        const dragScale = PHYSICS_DEFAULTS.waterDensityDrag * depthFactor * (wheel.surface.sinkDrag + 0.35);
-        const speedMag = Math.hypot(_ptVel.x, _ptVel.z);
-        viscousDragX = -_ptVel.x * speedMag * dragScale * 22;
-        viscousDragZ = -_ptVel.z * speedMag * dragScale * 22;
+      wheel.waterDragForceN = 0;
+      if (wheel.inWater && wheel.waterSubmergedFraction > 0.001) {
+        // Reduce tire-ground traction smoothly with submersion depth
+        const submergedGripScale = 1.0 - wheel.waterSubmergedFraction * 0.34;
+        wheel.forces.fx *= submergedGripScale;
+        wheel.forces.fy *= 1.0 - wheel.waterSubmergedFraction * 0.28;
+
+        // Relative velocity between wheel and moving water current
+        const rvx = _ptVel.x - wheel.waterFlowX;
+        const rvz = _ptVel.z - wheel.waterFlowZ;
+        const relSpd = Math.hypot(rvx, rvz);
+        const frontalArea = wc.width * (wc.radius * 2 * wheel.waterSubmergedFraction);
+        const mudBoost = wheel.surface.type === 'mud' ? 1.35 : 1.0;
+        const dragCoeff = (PHYSICS_DEFAULTS.waterDensityDrag * 115 * frontalArea * mudBoost);
+        const dragMag = dragCoeff * (relSpd + 0.15) * relSpd;
+        const clampedDrag = Math.min(normalForce * 0.95 + 1400, dragMag);
+        if (relSpd > 0.001) {
+          viscousDragX = -(rvx / relSpd) * clampedDrag;
+          viscousDragZ = -(rvz / relSpd) * clampedDrag;
+          wheel.waterDragForceN = clampedDrag;
+        }
       } else if (wheel.surface.sinkDrag > 0.1) {
         const speedMag = Math.hypot(_ptVel.x, _ptVel.z);
         viscousDragX = -_ptVel.x * speedMag * wheel.surface.sinkDrag * 18;
@@ -736,6 +781,42 @@ export class Vehicle {
           dt,
         );
       }
+    }
+
+    // Phase 3c: Distributed chassis buoyancy, hydrodynamic drag, angular damping & flooding exposure
+    if (this.waterVolume.isEnabled()) {
+      const lvW = this.body.linvel();
+      const avW = this.body.angvel();
+      this.waterState.stepBuoyancy(
+        this.waterVolume,
+        _currPos.x,
+        _currPos.y,
+        _currPos.z,
+        _currQuat.x,
+        _currQuat.y,
+        _currQuat.z,
+        _currQuat.w,
+        lvW.x,
+        lvW.y,
+        lvW.z,
+        avW.x,
+        avW.y,
+        avW.z,
+        (fx, fy, fz, px, py, pz) => {
+          this.body.addForceAtPoint({ x: fx, y: fy, z: fz }, { x: px, y: py, z: pz }, true);
+        },
+      );
+
+      // Gentle angular damping when chassis hull is partially or fully submerged
+      if (this.waterState.submergedFraction > 0.05) {
+        const angDamp = Math.max(0.75, 1 - this.waterState.spec.angularDragCoeff * this.waterState.submergedFraction * dt);
+        this.body.setAngvel(
+          { x: avW.x * angDamp, y: avW.y * angDamp, z: avW.z * angDamp },
+          true,
+        );
+      }
+
+      this.waterState.stepExposure(dt, Math.hypot(lvW.x, lvW.z), this.damage);
     }
 
     // Phase 3b: Underbody skidplate / bellypan / differential contact against deformed soil & center berms
@@ -961,6 +1042,7 @@ export class Vehicle {
       normalForce: Math.round(w.suspension.force),
       inWater: w.inWater,
       waterDepth: w.waterDepth,
+      submergedFraction: w.waterSubmergedFraction,
     }));
   }
 

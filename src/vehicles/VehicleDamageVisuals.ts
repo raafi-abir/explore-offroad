@@ -166,12 +166,19 @@ export function updateDamagedLightOutputs(
     return 1;
   };
 
-  const hlL = damage ? flicker(damage.body.headlightLeft, 1.1) : 1;
-  const hlR = damage ? flicker(damage.body.headlightRight, 2.3) : 1;
-  const tlL = damage ? (damage.body.taillightLeft <= 0.15 ? 0 : damage.body.taillightLeft < 0.55 ? 0.5 : 1) : 1;
-  const tlR = damage ? (damage.body.taillightRight <= 0.15 ? 0 : damage.body.taillightRight < 0.55 ? 0.5 : 1) : 1;
+  const elecHealth = damage ? damage.mechanical.electrical : 1;
+  const elecScale = elecHealth <= 0.1
+    ? 0.08
+    : elecHealth < 0.65
+      ? (Math.sin(elapsedSec * 17.5) * Math.sin(elapsedSec * 6.3) > -0.3 ? elecHealth : elecHealth * 0.25)
+      : 1;
 
-  rig.headlightMat.emissiveIntensity = headlightsOn ? 3.2 : 0.75;
+  const hlL = (damage ? flicker(damage.body.headlightLeft, 1.1) : 1) * elecScale;
+  const hlR = (damage ? flicker(damage.body.headlightRight, 2.3) : 1) * elecScale;
+  const tlL = (damage ? (damage.body.taillightLeft <= 0.15 ? 0 : damage.body.taillightLeft < 0.55 ? 0.5 : 1) : 1) * Math.max(0.25, elecScale);
+  const tlR = (damage ? (damage.body.taillightRight <= 0.15 ? 0 : damage.body.taillightRight < 0.55 ? 0.5 : 1) : 1) * Math.max(0.25, elecScale);
+
+  rig.headlightMat.emissiveIntensity = (headlightsOn ? 3.2 : 0.75) * elecScale;
   parts.hlLeftMat.emissiveIntensity = (headlightsOn ? 3.2 : 0.75) * hlL;
   parts.hlRightMat.emissiveIntensity = (headlightsOn ? 3.2 : 0.75) * hlR;
   if (rig.headlights[0]) rig.headlights[0].intensity = headlightsOn ? 160 * hlL : 0;

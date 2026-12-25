@@ -19,6 +19,7 @@ export interface WheelTelemetry {
   normalForce: number;
   inWater: boolean;
   waterDepth: number;
+  submergedFraction: number;
 }
 
 export interface VehicleTelemetry {
@@ -39,6 +40,14 @@ export interface VehicleTelemetry {
   mudLevel: number; // 0..1 visual mud buildup
   underbodyContact: boolean;
   underbodyDragN: number;
+  waterDepth: number;
+  waterSubmerged: number; // 0..1 hull submersion
+  engineFlood: number; // 0..1 intake flooding exposure
+  engineStalled: boolean;
+  electricalHealth: number; // 0..1
+  buoyancyForceN: number;
+  waterDragN: number;
+  waterFlowSpeed: number;
   damageOverall: number; // 0..1
   damageWarnings: string[];
   wheels: WheelTelemetry[];
@@ -141,6 +150,14 @@ export function createInitialGameState(): GameState {
       mudLevel: 0,
       underbodyContact: false,
       underbodyDragN: 0,
+      waterDepth: 0,
+      waterSubmerged: 0,
+      engineFlood: 0,
+      engineStalled: false,
+      electricalHealth: 1,
+      buoyancyForceN: 0,
+      waterDragN: 0,
+      waterFlowSpeed: 0,
       damageOverall: 1,
       damageWarnings: [],
       wheels: [],

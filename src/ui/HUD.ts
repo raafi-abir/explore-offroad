@@ -294,6 +294,7 @@ export class HUD {
         <div class="flex justify-between"><span>Deform</span><span>${p.deformChunks} ch / ${p.deformMs.toFixed(2)} ms</span></div>
         <div class="flex justify-between"><span>Coll</span><span>${p.deformCollChunks} ch / ${p.deformCollMs.toFixed(2)} ms (#${p.deformCollRebuilds})</span></div>
         <div class="flex justify-between"><span>Belly</span><span>${t.underbodyContact ? `Hit (${Math.round(t.underbodyDragN)} N)` : 'Clear'}</span></div>
+        <div class="flex justify-between"><span>Water</span><span>${t.waterDepth > 0.01 ? `${t.waterDepth.toFixed(2)}m ${Math.round(t.waterSubmerged * 100)}% ${Math.round(t.buoyancyForceN)}N` : 'Dry'}${t.engineFlood > 0.05 ? ` F:${Math.round(t.engineFlood * 100)}%` : ''}</span></div>
         <div class="flex justify-between"><span>Dmg</span><span>${p.damageImpacts} hits / ${p.damageCalcMs.toFixed(2)} ms</span></div>
         <div class="flex justify-between"><span>Res</span><span>${p.resolution}</span></div>
       `;

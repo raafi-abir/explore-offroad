@@ -200,6 +200,6 @@ export const PHYSICS_CONFIG = {
 
 export const SIMULATION_LIMITATIONS = [
   'Dynamic terrain deformation pairs 0.30–0.60 m chunked visual meshes and wheel raycast soil sampling with localized 24×24 m Rapier heightfield chunk colliders (10×10 untouched, 16×16 / 1.5 m spacing when deformed) plus a 5-point underbody skidplate solver; deformation persists for the current session only.',
-  'Water physics simulates shallow-water drag, wheel splashes, and visual ripples; deep-water buoyancy and engine flooding are not modeled.',
+  'Water physics couples a synchronized analytic wave/flow WaterVolume with independent per-wheel immersion drag, 8-point distributed buoyancy, intake flooding/hydrolock stalling, and sustained-immersion electrical/drivetrain exposure (session-only; no full CFD fluid simulation).',
   'Vehicles, textures, foliage, and audio are procedurally generated in TypeScript/GLSL/Web Audio with zero external file dependencies.',
 ];

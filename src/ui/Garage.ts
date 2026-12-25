@@ -151,7 +151,7 @@ export class Garage {
         : 1;
       const frontLights = snap ? Math.min(snap.body.headlightLeft, snap.body.headlightRight) : 1;
       const rearLights = snap ? Math.min(snap.body.taillightLeft, snap.body.taillightRight) : 1;
-      const mech = snap?.mechanical ?? { engine: 1, transmission: 1, drivetrain: 1, steering: 1, steeringBiasRad: 0 };
+      const mech = snap?.mechanical ?? { engine: 1, transmission: 1, drivetrain: 1, steering: 1, electrical: 1, steeringBiasRad: 0 };
       const wheels = snap?.wheels ?? c.wheels.map((w) => ({ id: w.id, tireHealth: 1, suspensionHealth: 1, punctured: false, blownOut: false }));
       const wear = 1 - overall;
       const needsRepair = wear > 0.004;
@@ -172,6 +172,7 @@ export class Garage {
             ${this.renderBar('Body Panels', bodyAvg)}
             ${this.renderBar('Headlights', frontLights)}
             ${this.renderBar('Taillights', rearLights)}
+            ${this.renderBar('Electrical', mech.electrical ?? 1)}
           </div>
           <div class="pt-1 border-t border-white/8">
             <div class="text-[10px] text-[#f2f0ec]/50 mb-1.5">Wheels &amp; Suspension (${wheels.length})</div>

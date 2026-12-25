@@ -60,6 +60,7 @@ export interface MechanicalDamageState {
   transmission: number; // 0..1
   drivetrain: number; // 0..1
   steering: number; // 0..1
+  electrical: number; // 0..1 (affected by sustained deep-water immersion)
   steeringBiasRad: number; // persistent pull from front-side steering damage
 }
 
@@ -183,6 +184,7 @@ export class VehicleDamage {
       transmission: 1,
       drivetrain: 1,
       steering: 1,
+      electrical: 1,
       steeringBiasRad: 0,
     };
 
@@ -530,8 +532,13 @@ export class VehicleDamage {
       sum += this.body[id];
       count++;
     }
-    sum += this.mechanical.engine + this.mechanical.transmission + this.mechanical.drivetrain + this.mechanical.steering;
-    count += 4;
+    sum +=
+      this.mechanical.engine +
+      this.mechanical.transmission +
+      this.mechanical.drivetrain +
+      this.mechanical.steering +
+      this.mechanical.electrical;
+    count += 5;
     for (const w of this.wheels) {
       sum += w.tireHealth + w.suspensionHealth;
       count += 2;
@@ -555,6 +562,7 @@ export class VehicleDamage {
     this.mechanical.transmission = 1;
     this.mechanical.drivetrain = 1;
     this.mechanical.steering = 1;
+    this.mechanical.electrical = 1;
     this.mechanical.steeringBiasRad = 0;
     for (const w of this.wheels) {
       w.tireHealth = 1;
@@ -586,6 +594,7 @@ export class VehicleDamage {
     this.mechanical.transmission = clamp01(snap.mechanical.transmission ?? 1);
     this.mechanical.drivetrain = clamp01(snap.mechanical.drivetrain ?? 1);
     this.mechanical.steering = clamp01(snap.mechanical.steering ?? 1);
+    this.mechanical.electrical = clamp01(snap.mechanical.electrical ?? 1);
     this.mechanical.steeringBiasRad = snap.mechanical.steeringBiasRad ?? 0;
     const len = Math.min(this.wheels.length, snap.wheels.length);
     for (let i = 0; i < len; i++) {

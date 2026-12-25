@@ -259,35 +259,99 @@ export class WeatherSystem {
           );
         }
 
+        // Chassis bow-wave spray when plowing through deep water (reuses existing particle pool)
+        const ws = vehicle.waterState;
+        if (ws.submergedPoints > 0 && ws.bowWaveStrength > 0.16 && densityScale > 0.35) {
+          vehicle.getPosition(this.tmpPos);
+          const halfLen = vehicle.config.chassisHalfExtents.z * 0.92;
+          const halfW = vehicle.config.chassisHalfExtents.x * 0.85;
+          const waterY = this.tmpPos.y + Math.min(0.45, ws.avgDepth * 0.4);
+          const isMuddy = ws.turbidity > 0.45;
+          const foamHex = isMuddy ? 0xb5a48a : 0xe6f3fa;
+          this.tmpColor.setHex(foamHex);
+
+          if (speed > 1.4) {
+            // Left & right bow-wave rooster tails
+            const rx = -this.tmpFwd.z;
+            const rz = this.tmpFwd.x;
+            const bowCount = speed > 4.5 ? 2 : 1;
+            for (let b = 0; b < bowCount; b++) {
+              const side = b % 2 === 0 ? -1 : 1;
+              const bx = this.tmpPos.x + this.tmpFwd.x * halfLen + rx * halfW * side;
+              const bz = this.tmpPos.z + this.tmpFwd.z * halfLen + rz * halfW * side;
+              const outSpd = (1.6 + speed * 0.28) * ws.bowWaveStrength;
+              this.spawn(
+                bx,
+                waterY,
+                bz,
+                rx * side * outSpd - this.tmpFwd.x * speed * 0.22,
+                1.4 + ws.bowWaveStrength * 1.9 + Math.random() * 0.6,
+                rz * side * outSpd - this.tmpFwd.z * speed * 0.22,
+                0.42 + Math.random() * 0.25,
+                this.tmpColor.r,
+                this.tmpColor.g,
+                this.tmpColor.b,
+              );
+            }
+          } else if (Math.random() < 0.35) {
+            // Gentle stationary ripple foam around submerged chassis
+            const ang = Math.random() * Math.PI * 2;
+            const rad = 1.6 + Math.random() * 0.8;
+            this.spawn(
+              this.tmpPos.x + Math.cos(ang) * rad,
+              waterY - 0.1,
+              this.tmpPos.z + Math.sin(ang) * rad,
+              Math.cos(ang) * 0.45,
+              0.35 + Math.random() * 0.2,
+              Math.sin(ang) * 0.45,
+              0.55,
+              this.tmpColor.r,
+              this.tmpColor.g,
+              this.tmpColor.b,
+            );
+          }
+        }
+
         for (let i = 0; i < vehicle.wheels.length; i++) {
           const w = vehicle.wheels[i];
           if (!w.grounded && !w.inWater) continue;
 
           const slipMag = Math.abs(w.forces.slipRatio) + Math.abs(w.forces.slipAngleRad) * 0.8;
+          const wheelLinearSpd = Math.abs(w.omega * w.config.radius);
+          const splashSpeed = Math.max(speed, wheelLinearSpd);
           const rutDepth = getRutDepthAt ? getRutDepthAt(w.contactPoint.x, w.contactPoint.z) : 0;
           const softExcavation = w.surface.type === 'mud' || w.surface.type === 'dirt' || w.surface.type === 'gravel';
           const wetSplash = rainIntensity > 0.3 && speed > 2.0;
-          const activeSpray = w.inWater || wetSplash
-            ? speed > 0.9
-            : speed > 2.0 || (softExcavation && slipMag > 0.2);
+          const activeSpray = w.inWater
+            ? splashSpeed > 0.75
+            : wetSplash
+              ? speed > 2.0
+              : speed > 2.0 || (softExcavation && slipMag > 0.2);
 
           if (activeSpray) {
-            const colorHex = w.inWater || (wetSplash && Math.random() > 0.5) ? 0xddeef7 : w.surface.particleColor;
+            const muddyWater = w.inWater && (w.surface.type === 'mud' || w.waterTurbidity > 0.45);
+            const colorHex = muddyWater
+              ? 0x9b8668
+              : w.inWater || (wetSplash && Math.random() > 0.5)
+                ? 0xddeef7
+                : w.surface.particleColor;
             this.tmpColor.setHex(colorHex);
             const gravelBoost = w.surface.type === 'gravel' ? 1.35 : w.surface.type === 'mud' ? 1.25 : 1.0;
             const kickStrength = w.inWater
-              ? 3.2
+              ? Math.min(4.8, (1.4 + splashSpeed * 0.32) * (0.45 + w.waterSubmergedFraction * 0.85))
               : Math.min(3.4, (speed * 0.16 + slipMag * 1.55) * gravelBoost);
-            const spawnCount = softExcavation && slipMag > 0.45 && densityScale > 0.6 ? 2 : 1;
+            const spawnCount = w.inWater
+              ? (w.waterSubmergedFraction > 0.4 && splashSpeed > 3.5 && densityScale > 0.5 ? 2 : 1)
+              : (softExcavation && slipMag > 0.45 && densityScale > 0.6 ? 2 : 1);
             for (let s = 0; s < spawnCount; s++) {
               this.spawn(
-                w.contactPoint.x + (Math.random() - 0.5) * 0.32,
-                w.inWater ? w.worldCenter.y - w.config.radius * 0.2 : w.contactPoint.y + 0.14,
-                w.contactPoint.z + (Math.random() - 0.5) * 0.32,
-                -this.tmpFwd.x * kickStrength + (Math.random() - 0.5) * 1.5,
-                (w.inWater ? 2.4 : 0.95 + (w.surface.type === 'gravel' ? 0.35 : 0)) + Math.random() * 1.3,
-                -this.tmpFwd.z * kickStrength + (Math.random() - 0.5) * 1.5,
-                w.inWater ? 0.45 : 0.7 + Math.random() * 0.45,
+                w.inWater ? w.worldCenter.x + (Math.random() - 0.5) * 0.42 : w.contactPoint.x + (Math.random() - 0.5) * 0.32,
+                w.inWater ? w.worldCenter.y - w.config.radius * 0.15 : w.contactPoint.y + 0.14,
+                w.inWater ? w.worldCenter.z + (Math.random() - 0.5) * 0.42 : w.contactPoint.z + (Math.random() - 0.5) * 0.32,
+                -this.tmpFwd.x * kickStrength + (Math.random() - 0.5) * (w.inWater ? 2.1 : 1.5),
+                (w.inWater ? 1.6 + w.waterSubmergedFraction * 2.1 : 0.95 + (w.surface.type === 'gravel' ? 0.35 : 0)) + Math.random() * 1.3,
+                -this.tmpFwd.z * kickStrength + (Math.random() - 0.5) * (w.inWater ? 2.1 : 1.5),
+                w.inWater ? 0.38 + Math.random() * 0.22 : 0.7 + Math.random() * 0.45,
                 this.tmpColor.r,
                 this.tmpColor.g,
                 this.tmpColor.b,

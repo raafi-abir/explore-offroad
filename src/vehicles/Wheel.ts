@@ -26,6 +26,11 @@ export class Wheel {
   public grounded = false;
   public inWater = false;
   public waterDepth = 0;
+  public waterSubmergedFraction = 0; // 0 = dry, 0..1 = partial, 1 = fully submerged wheel
+  public waterFlowX = 0;
+  public waterFlowZ = 0;
+  public waterTurbidity = 0;
+  public waterDragForceN = 0;
   public surface: SurfaceProperties = SURFACES.dirt;
   public contactPoint = { x: 0, y: 0, z: 0 };
   public contactNormal = { x: 0, y: 1, z: 0 };
@@ -58,6 +63,11 @@ export class Wheel {
     this.grounded = false;
     this.inWater = false;
     this.waterDepth = 0;
+    this.waterSubmergedFraction = 0;
+    this.waterFlowX = 0;
+    this.waterFlowZ = 0;
+    this.waterTurbidity = 0;
+    this.waterDragForceN = 0;
     this.suspensionCompressionRatio = 0;
     this.staticDeflection = 0;
     this.rutDepth = 0;
