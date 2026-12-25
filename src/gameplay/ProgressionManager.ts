@@ -40,6 +40,7 @@ export class ProgressionManager {
       completedMissions: this.state.completedMissions,
       discoveredCheckpoints: this.state.discoveredCheckpoints,
       customizations: this.state.customizations,
+      builds: this.state.builds,
       settings: this.state.settings,
     });
   }
@@ -53,6 +54,7 @@ export class ProgressionManager {
     this.state.completedMissions = fresh.completedMissions;
     this.state.discoveredCheckpoints = fresh.discoveredCheckpoints;
     this.state.customizations = fresh.customizations;
+    this.state.builds = fresh.builds;
     this.state.settings = fresh.settings;
   }
 }

@@ -6,6 +6,11 @@ import {
   type VehicleCustomization,
   type VehicleId,
 } from '../config/GameConfig';
+import {
+  createDefaultVehicleBuild,
+  sanitizeVehicleBuild,
+  type VehicleBuildState,
+} from '../vehicles/UpgradeSystem';
 
 const SAVE_KEY = 'offroad_sim_save_v2';
 
@@ -17,6 +22,7 @@ export interface SaveData {
   completedMissions: Record<string, { bestTimeSec: number; completions: number }>;
   discoveredCheckpoints: string[];
   customizations: Record<VehicleId, VehicleCustomization>;
+  builds: Record<VehicleId, VehicleBuildState>;
   settings: GameSettings;
 }
 
@@ -33,6 +39,11 @@ export class SaveManager {
         pickup: { ...DEFAULT_CUSTOMIZATIONS.pickup },
         suv: { ...DEFAULT_CUSTOMIZATIONS.suv },
         truck6x6: { ...DEFAULT_CUSTOMIZATIONS.truck6x6 },
+      },
+      builds: {
+        pickup: createDefaultVehicleBuild('pickup'),
+        suv: createDefaultVehicleBuild('suv'),
+        truck6x6: createDefaultVehicleBuild('truck6x6'),
       },
       settings: {
         ...DEFAULT_SETTINGS,
@@ -54,13 +65,18 @@ export class SaveManager {
             ? parsed.unlockedVehicles
             : base.unlockedVehicles,
         selectedEnvironment: parsed.selectedEnvironment ?? base.selectedEnvironment,
-        credits: typeof parsed.credits === 'number' ? parsed.credits : 0,
-        completedMissions: parsed.completedMissions ?? {},
+        credits: typeof parsed.credits === 'number' && Number.isFinite(parsed.credits) ? Math.max(0, parsed.credits) : 0,
+        completedMissions: parsed.completedMissions && typeof parsed.completedMissions === 'object' ? parsed.completedMissions : {},
         discoveredCheckpoints: Array.isArray(parsed.discoveredCheckpoints) ? parsed.discoveredCheckpoints : [],
         customizations: {
           pickup: { ...base.customizations.pickup, ...(parsed.customizations?.pickup ?? {}) },
           suv: { ...base.customizations.suv, ...(parsed.customizations?.suv ?? {}) },
           truck6x6: { ...base.customizations.truck6x6, ...(parsed.customizations?.truck6x6 ?? {}) },
+        },
+        builds: {
+          pickup: sanitizeVehicleBuild('pickup', parsed.builds?.pickup),
+          suv: sanitizeVehicleBuild('suv', parsed.builds?.suv),
+          truck6x6: sanitizeVehicleBuild('truck6x6', parsed.builds?.truck6x6),
         },
         settings: {
           ...base.settings,

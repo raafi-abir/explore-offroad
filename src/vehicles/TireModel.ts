@@ -1,4 +1,5 @@
 import type { SurfaceProperties } from '../physics/SurfaceManager';
+import type { TirePressureModifiers, TireProfile } from './TireConfig';
 
 export interface TireForces {
   fx: number; // longitudinal force (N) along wheel forward
@@ -35,6 +36,8 @@ export class TireModel {
     rutDepth = 0,
     compaction = 0,
     wetness = 0,
+    tireProfile?: TireProfile,
+    pressureMods?: TirePressureModifiers,
   ): TireForces {
     if (normalForce <= 1) {
       out.fx = 0;
@@ -70,15 +73,18 @@ export class TireModel {
     let extraBulldozeCrr = 0;
     let softSlipPenalty = 0;
 
+    const mudShed = tireProfile ? tireProfile.mudShedding : 0.35;
     if (isDeformable && (rutDepth > 0.002 || compaction > 0.01)) {
       if (surface.type === 'mud') {
         // Shallow compaction firms slightly; deep churned mud turns soupy & loses peak traction
+        // Mud-terrain tires shed packed mud much better than street/AT treads
+        const shedResist = 1 - mudShed * 0.55;
         const compactBonus = compaction * (1 - rutNorm) * 0.05;
-        const churnLoss = rutNorm * (0.14 + 0.14 * wetness);
+        const churnLoss = rutNorm * (0.14 + 0.14 * wetness) * shedResist;
         soilGripScale = Math.max(0.68, 1 + compactBonus - churnLoss);
         rutLatChannelScale = 1 + rutNorm * 0.22;
-        extraBulldozeCrr = rutNorm * (0.095 + 0.045 * wetness);
-        softSlipPenalty = 0.22 + 0.08 * wetness;
+        extraBulldozeCrr = rutNorm * (0.095 + 0.045 * wetness) * (0.7 + 0.3 * shedResist);
+        softSlipPenalty = (0.22 + 0.08 * wetness) * shedResist;
       } else if (surface.type === 'dirt') {
         const compactBonus = compaction * (1 - rutNorm) * 0.07;
         const churnLoss = rutNorm * (0.06 + 0.10 * wetness);
@@ -99,8 +105,13 @@ export class TireModel {
       }
     }
 
-    const muLong = surface.friction * tireLongGrip * soilGripScale;
-    const muLat = surface.friction * tireLatGrip * surface.lateralGripScale * soilGripScale * rutLatChannelScale;
+    const surfTireLong = tireProfile ? tireProfile.surfaceFriction[surface.type] : 1.0;
+    const surfTireLat = tireProfile ? tireProfile.surfaceLateral[surface.type] : 1.0;
+    const pLong = pressureMods ? pressureMods.longGripScale : 1.0;
+    const pLat = pressureMods ? pressureMods.latGripScale : 1.0;
+
+    const muLong = surface.friction * tireLongGrip * surfTireLong * pLong * soilGripScale;
+    const muLat = surface.friction * tireLatGrip * surfTireLat * pLat * surface.lateralGripScale * soilGripScale * rutLatChannelScale;
     const maxLongForce = normalForce * muLong;
     const maxLatForce = normalForce * muLat;
 
@@ -149,9 +160,15 @@ export class TireModel {
       isSliding = true;
     }
 
-    // Rolling resistance opposing wheel motion (stronger in mud, water, and deep carved ruts!)
+    // Rolling resistance opposing wheel motion (stronger in mud, water, low PSI flex, and deep carved ruts!)
     // Smooth linear ramp over 0.08 m/s avoids discontinuity at zero while settling naturally without long creep.
-    const crr = surface.rollingResistance + extraBulldozeCrr;
+    const tireCrrDelta = tireProfile
+      ? (surface.type === 'dirt' || surface.type === 'rock' || surface.type === 'ramp'
+          ? tireProfile.hardCrrDelta
+          : tireProfile.softCrrDelta)
+      : 0;
+    const pressureCrr = pressureMods ? pressureMods.crrDelta : 0;
+    const crr = Math.max(0.008, surface.rollingResistance + extraBulldozeCrr + tireCrrDelta + pressureCrr);
     const rrForce = -Math.sign(vLong) * normalForce * crr * Math.min(1, Math.abs(vLong) * 12.0);
 
     out.fx = fx + rrForce;

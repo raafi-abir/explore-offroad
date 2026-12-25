@@ -44,6 +44,8 @@ export class Drivetrain {
     engineTorqueScale = 1,
     drivetrainEffScale = 1,
     engineHeatOffsetC = 0,
+    openLsBias = 0.42,
+    diffLockGain = 1.0,
   ): { torques: number[]; engineBrakeTorques: number[]; shifted: { from: number; to: number } | null } {
     const wheels = this.config.wheels;
     const torques = new Array<number>(wheels.length).fill(0);
@@ -92,7 +94,8 @@ export class Drivetrain {
           axleTorque,
           wheelOmegas[leftIdx],
           wheelOmegas[rightIdx],
-          this.diffLock ? 1.0 : 0.42,
+          this.diffLock ? 1.0 : openLsBias,
+          diffLockGain,
         );
         torques[leftIdx] = split.left;
         torques[rightIdx] = split.right;

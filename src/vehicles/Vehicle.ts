@@ -11,6 +11,21 @@ import { WinchSystem, type WinchEventResult } from './WinchSystem';
 import { RecoveryBoardManager } from './RecoveryBoards';
 import type { RecoveryAnchorRegistry } from './RecoveryAnchors';
 import {
+  computeTirePressureModifiers,
+  createPressureModifiers,
+  TIRE_PROFILES,
+  VEHICLE_TIRE_SPECS,
+  type TireProfile,
+  type VehicleTireSpec,
+} from './TireConfig';
+import {
+  cloneVehicleBuild,
+  computeUpgradeEffects,
+  createDefaultVehicleBuild,
+  type ComputedUpgradeEffects,
+  type VehicleBuildState,
+} from './UpgradeSystem';
+import {
   computeWheelSubmergedFraction,
   createWaterSample,
   WaterVolume,
@@ -64,6 +79,7 @@ const _tireDmgMods: TireDamageModifiers = { gripScale: 1, extraRollingResistance
 const _suspDmgMods: SuspensionDamageModifiers = { stiffnessScale: 1, dampingScale: 1, sagMeters: 0 };
 const _probeWorld = new THREE.Vector3();
 const _wheelWaterSample = createWaterSample();
+const _pressureMods = createPressureModifiers();
 
 interface UnderbodyProbe {
   x: number;
@@ -88,6 +104,11 @@ export class Vehicle {
   public readonly waterState: VehicleWaterState;
   public readonly winch: WinchSystem;
   public readonly recoveryBoards = new RecoveryBoardManager();
+  public build: VehicleBuildState;
+  public readonly tireSpec: VehicleTireSpec;
+  public tireProfile: TireProfile;
+  public upgradeEffects: ComputedUpgradeEffects;
+  private lastAddedMassKg = 0;
   private readonly waterVolume: WaterVolume;
 
   public throttle = 0;
@@ -131,9 +152,14 @@ export class Vehicle {
     private readonly terrainDeformation?: TerrainDeformationField,
     waterVolume?: WaterVolume,
     public readonly anchorRegistry?: RecoveryAnchorRegistry,
+    initialBuild?: VehicleBuildState,
   ) {
     this.spawnPos.set(spawnX, spawnY, spawnZ);
     this.spawnYaw = spawnYaw;
+    this.tireSpec = VEHICLE_TIRE_SPECS[config.id];
+    this.build = initialBuild ? cloneVehicleBuild(initialBuild) : createDefaultVehicleBuild(config.id);
+    this.tireProfile = TIRE_PROFILES[this.build.tireType];
+    this.upgradeEffects = computeUpgradeEffects(config.id, this.build);
     this.waterState = new VehicleWaterState(config);
     this.winch = new WinchSystem(config);
     this.waterVolume = waterVolume ?? new WaterVolume(surfaces.getWaterLevel(), surfaces.getWaterLevel() > -100);
@@ -214,6 +240,43 @@ export class Vehicle {
     this.prevPos.set(spawnX, spawnY, spawnZ);
     this.prevQuat.copy(initQ);
     this.lastPosition.set(spawnX, spawnY, spawnZ);
+    this.applyBuild(this.build);
+  }
+
+  /**
+   * Applies tire type, axle PSI, and upgrades to live physics subsystems WITHOUT
+   * rebuilding geometry or resetting existing tire/body/mechanical damage.
+   */
+  applyBuild(nextBuild: VehicleBuildState): void {
+    this.build = cloneVehicleBuild(nextBuild);
+    this.tireProfile = TIRE_PROFILES[this.build.tireType];
+    this.upgradeEffects = computeUpgradeEffects(this.config.id, this.build);
+
+    for (let i = 0; i < this.wheels.length; i++) {
+      const w = this.wheels[i];
+      const axlePsi = this.build.axlePsi[w.config.axleIndex] ?? this.tireSpec.defaultPsi;
+      w.tirePsi = Math.max(this.tireSpec.minPsi, Math.min(this.tireSpec.maxPsi, axlePsi));
+    }
+
+    this.damage.setProtectionArmor(this.upgradeEffects.armorDamageMult);
+    this.waterState.setSnorkelLiftMeters(this.upgradeEffects.snorkelLiftM);
+    this.winch.applyUpgradeLevel(this.upgradeEffects.winchLevel);
+
+    if (this.lastAddedMassKg !== this.upgradeEffects.addedMassKg) {
+      this.lastAddedMassKg = this.upgradeEffects.addedMassKg;
+      const totalMass = this.config.massKg + this.lastAddedMassKg;
+      const he = this.config.chassisHalfExtents;
+      this.collider.setMassProperties(
+        totalMass,
+        { x: this.config.centerOfMassOffset.x, y: this.config.centerOfMassOffset.y, z: this.config.centerOfMassOffset.z },
+        {
+          x: (totalMass / 12) * (he.y * 2 * he.y * 2 + he.z * 2 * he.z * 2) * 1.15,
+          y: (totalMass / 12) * (he.x * 2 * he.x * 2 + he.z * 2 * he.z * 2) * 1.25,
+          z: (totalMass / 12) * (he.x * 2 * he.x * 2 + he.y * 2 * he.y * 2) * 1.15,
+        },
+        { x: 0, y: 0, z: 0, w: 1 },
+      );
+    }
   }
 
   get group(): THREE.Group {
@@ -372,9 +435,12 @@ export class Vehicle {
       this.wheelOmegas[i] = this.wheels[i].omega;
     }
     const forwardSpeed = _linVel.dot(_chassisFwd);
-    const engineTorqueScale = this.damage.getEngineTorqueScale() * this.waterState.getEngineFloodTorqueScale();
+    const engineTorqueScale =
+      this.damage.getEngineTorqueScale() *
+      this.waterState.getEngineFloodTorqueScale() *
+      this.upgradeEffects.engineTorqueScale;
     const drivetrainEffScale = this.damage.getDrivetrainEfficiencyScale();
-    const engineHeatOffsetC = this.damage.getEngineHeatOffsetC();
+    const engineHeatOffsetC = this.damage.getEngineHeatOffsetC() + this.upgradeEffects.engineHeatOffsetC;
     const { torques: driveTorques, engineBrakeTorques, shifted } = this.drivetrain.computeWheelTorques(
       dt,
       this.throttle,
@@ -384,6 +450,8 @@ export class Vehicle {
       engineTorqueScale,
       drivetrainEffScale,
       engineHeatOffsetC,
+      this.upgradeEffects.openLsBias,
+      this.upgradeEffects.diffLockGain,
     );
     if (shifted) {
       this.onGearShift?.(shifted.from, shifted.to);
@@ -480,13 +548,21 @@ export class Vehicle {
         }
       }
 
+      const wsDmg = this.damage.wheels[i];
+      const effPsi = wsDmg?.blownOut
+        ? 0
+        : wsDmg?.punctured
+          ? Math.min(wheel.tirePsi, this.tireSpec.minPsi * 0.8)
+          : wheel.tirePsi;
+      computeTirePressureModifiers(effPsi, this.tireSpec, wheel.surface.type, _pressureMods);
+
       const suspRes = wheel.suspension.update(
         validHit,
         hitDist,
-        effRadius,
+        Math.max(0.22, effRadius - _pressureMods.sidewallDeflectionM),
         dt,
-        _suspDmgMods.stiffnessScale,
-        _suspDmgMods.dampingScale,
+        _suspDmgMods.stiffnessScale * this.upgradeEffects.suspStiffnessScale * _pressureMods.springHarshnessScale,
+        _suspDmgMods.dampingScale * this.upgradeEffects.suspDampingScale,
         _suspDmgMods.sagMeters,
       );
       wheel.suspensionCompressionRatio = suspRes.compressionRatio;
@@ -570,7 +646,7 @@ export class Vehicle {
         const rw = this.wheels[ri];
         if (lw.grounded && rw.grounded) {
           const diff = lw.suspension.compression - rw.suspension.compression;
-          const arb = diff * this.config.antiRollStiffness;
+          const arb = diff * this.config.antiRollStiffness * this.upgradeEffects.antiRollScale;
           axleForces[li] += arb;
           axleForces[ri] -= arb;
         }
@@ -703,9 +779,16 @@ export class Vehicle {
       }
 
       // Compute combined-slip Pacejka tire forces coupled with soil rut depth, compaction, wetness,
-      // wheel damage, and deployable off-road recovery board grip boost
+      // wheel damage, surface-specific tire profile, independent wheel PSI, and recovery board boost
       this.damage.getTireModifiers(i, _tireDmgMods);
       const effRadius = wc.radius * _tireDmgMods.radiusScale;
+      const wsDmg = this.damage.wheels[i];
+      const effPsi = wsDmg?.blownOut
+        ? 0
+        : wsDmg?.punctured
+          ? Math.min(wheel.tirePsi, this.tireSpec.minPsi * 0.8)
+          : wheel.tirePsi;
+      computeTirePressureModifiers(effPsi, this.tireSpec, wheel.surface.type, _pressureMods);
       const boardBoost = this.recoveryBoards.getTractionBoostAt(
         wheel.contactPoint.x,
         wheel.contactPoint.y,
@@ -726,6 +809,8 @@ export class Vehicle {
         wheel.rutDepth,
         wheel.compaction,
         wetness,
+        this.tireProfile,
+        _pressureMods,
       );
 
       // Punctured / blown-out tire extra rolling resistance (smoothly ramped to 0 at standstill)
@@ -762,7 +847,10 @@ export class Vehicle {
         }
       } else if (wheel.surface.sinkDrag > 0.1) {
         const speedMag = Math.hypot(_ptVel.x, _ptVel.z);
-        const sinkScale = boardBoost > 1 ? 0.3 : 1.0;
+        const sinkScale =
+          (boardBoost > 1 ? 0.3 : 1.0) *
+          this.tireProfile.softSinkScale *
+          _pressureMods.softSinkScale;
         viscousDragX = -_ptVel.x * speedMag * wheel.surface.sinkDrag * 18 * sinkScale;
         viscousDragZ = -_ptVel.z * speedMag * wheel.surface.sinkDrag * 18 * sinkScale;
       }

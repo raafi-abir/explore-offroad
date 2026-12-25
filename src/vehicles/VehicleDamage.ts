@@ -148,6 +148,7 @@ export class VehicleDamage {
   private readonly halfZ: number;
   private readonly massScale: number;
   private readonly bumperArmor: number;
+  private protectionArmor = 1.0;
 
   constructor(public readonly config: VehicleConfig, bumperStyle: 'standard' | 'bullbar' | 'heavy' = 'standard') {
     this.halfX = config.chassisHalfExtents.x;
@@ -227,7 +228,7 @@ export class VehicleDamage {
     // Nonlinear energy scaling: low-speed bumps scratch lightly, high-speed hits crush & deform strongly
     const over = effectiveSpeed - minSpeed;
     const rawEnergy = Math.min(1.35, (over * over) / 210 + over / 36);
-    const baseDmg = rawEnergy * matHard * this.massScale;
+    const baseDmg = rawEnergy * matHard * this.massScale * this.protectionArmor;
 
     if (baseDmg < 0.008) {
       return {
@@ -464,6 +465,15 @@ export class VehicleDamage {
     ws.punctured = ws.tireHealth < 0.35;
     ws.blownOut = ws.tireHealth <= 0.02;
     this.visualDirty = true;
+  }
+
+  public setProtectionArmor(mult: number): void {
+    // Hard floor keeps vehicles destructible even at max armor upgrade
+    this.protectionArmor = Math.max(0.58, Math.min(1.0, Number.isFinite(mult) ? mult : 1.0));
+  }
+
+  public getProtectionArmor(): number {
+    return this.protectionArmor;
   }
 
   getEngineTorqueScale(): number {

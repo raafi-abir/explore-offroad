@@ -8,7 +8,22 @@ import {
   type WheelStyle,
 } from '../config/GameConfig';
 import { VEHICLE_CONFIGS, VEHICLE_ORDER } from '../vehicles/VehicleConfig';
-
+import {
+  PRESSURE_PRESET_LABELS,
+  PRESSURE_PRESET_ORDER,
+  TIRE_ORDER,
+  TIRE_PROFILES,
+  VEHICLE_TIRE_SPECS,
+  type PressurePresetId,
+} from '../vehicles/TireConfig';
+import {
+  computeUpgradeEffects,
+  getNextUpgradeCost,
+  UPGRADE_CATALOG,
+  UPGRADE_ORDER,
+  type UpgradeCategory,
+  type VehicleBuildState,
+} from '../vehicles/UpgradeSystem';
 import type { DamageSnapshot } from '../vehicles/VehicleDamage';
 import { buildWinchConfig } from '../vehicles/WinchSystem';
 
@@ -25,20 +40,28 @@ export interface RecoveryEquipmentSnapshot {
 export interface GarageCallbacks {
   onSelectPreview: (id: VehicleId) => void;
   onCustomizationChange: (id: VehicleId, cust: VehicleCustomization) => void;
+  onSelectOrBuyTire: (id: VehicleId, tireType: TireType) => void;
+  onSetAxlePsi: (id: VehicleId, axleIndex: number, psi: number) => void;
+  onApplyPressurePreset: (id: VehicleId, presetId: PressurePresetId) => void;
+  onBuyUpgrade: (id: VehicleId, category: UpgradeCategory) => void;
   onRepairVehicle: (id: VehicleId) => void;
   onConfirmAndDrive: (id: VehicleId) => void;
   onBack: () => void;
 }
 
+type GarageTab = 'specs' | 'tires' | 'upgrades' | 'condition' | 'customize' | 'compare';
+
 export class Garage {
   public readonly el: HTMLDivElement;
   private selectedId: VehicleId = 'pickup';
   private activeVehicleId: VehicleId = 'pickup';
-  private activeTab: 'specs' | 'condition' | 'customize' | 'compare' = 'specs';
+  private activeTab: GarageTab = 'specs';
   private customizations!: Record<VehicleId, VehicleCustomization>;
+  private builds!: Record<VehicleId, VehicleBuildState>;
   private damageSnapshots: Partial<Record<VehicleId, DamageSnapshot>> = {};
   private recoverySnapshots: Partial<Record<VehicleId, RecoveryEquipmentSnapshot>> = {};
   private credits = 0;
+  private creditsEl: HTMLElement;
   private specContainer: HTMLElement;
   private vehicleList: HTMLElement;
 
@@ -52,15 +75,22 @@ export class Garage {
           <h2 class="font-display text-4xl font-bold tracking-wide text-[#f2f0ec]">Garage</h2>
           <p class="text-xs text-[#f2f0ec]/60">Drag to rotate preview · Scroll to zoom</p>
         </div>
-        <button id="gar-back" class="pointer-events-auto sim-btn sim-btn-ghost">Back</button>
+        <div class="flex items-center gap-2.5 pointer-events-auto">
+          <div class="px-3 py-1.5 rounded bg-[#101215]/88 border border-white/14 text-xs">
+            <span class="text-[#f2f0ec]/55 mr-1.5">Credits</span>
+            <span id="gar-credits" class="font-mono-num font-bold text-[#f59e0b]">0 CR</span>
+          </div>
+          <button id="gar-back" class="sim-btn sim-btn-ghost">Back</button>
+        </div>
       </div>
 
       <div class="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
         <div id="gar-vehicles" class="pointer-events-auto flex items-center gap-2 flex-wrap"></div>
-        <div id="gar-specs" class="pointer-events-auto sim-surface rounded-md p-5 w-full lg:w-[460px]"></div>
+        <div id="gar-specs" class="pointer-events-auto sim-surface rounded-md p-5 w-full lg:w-[508px] max-h-[80vh] overflow-y-auto"></div>
       </div>
     `;
 
+    this.creditsEl = this.el.querySelector('#gar-credits')!;
     this.vehicleList = this.el.querySelector('#gar-vehicles')!;
     this.specContainer = this.el.querySelector('#gar-specs')!;
     this.el.querySelector('#gar-back')!.addEventListener('click', callbacks.onBack);
@@ -70,6 +100,7 @@ export class Garage {
     previewId: VehicleId,
     activeId: VehicleId,
     customizations: Record<VehicleId, VehicleCustomization>,
+    builds: Record<VehicleId, VehicleBuildState>,
     damageSnapshots: Partial<Record<VehicleId, DamageSnapshot>> = {},
     credits = 0,
     recoverySnapshots: Partial<Record<VehicleId, RecoveryEquipmentSnapshot>> = {},
@@ -77,6 +108,7 @@ export class Garage {
     this.selectedId = previewId;
     this.activeVehicleId = activeId;
     this.customizations = customizations;
+    this.builds = builds;
     this.damageSnapshots = damageSnapshots;
     this.recoverySnapshots = recoverySnapshots;
     this.credits = credits;
@@ -92,6 +124,19 @@ export class Garage {
     this.damageSnapshots = damageSnapshots;
     this.recoverySnapshots = recoverySnapshots;
     this.credits = credits;
+    this.render();
+  }
+
+  updateBuild(
+    builds: Record<VehicleId, VehicleBuildState>,
+    credits: number,
+    damageSnapshots?: Partial<Record<VehicleId, DamageSnapshot>>,
+    recoverySnapshots?: Partial<Record<VehicleId, RecoveryEquipmentSnapshot>>,
+  ): void {
+    this.builds = builds;
+    this.credits = credits;
+    if (damageSnapshots) this.damageSnapshots = damageSnapshots;
+    if (recoverySnapshots) this.recoverySnapshots = recoverySnapshots;
     this.render();
   }
 
@@ -111,7 +156,22 @@ export class Garage {
     `;
   }
 
+  private renderRatingBar(label: string, val: number): string {
+    const pct = Math.round(Math.max(0, Math.min(100, val)));
+    return `
+      <div class="flex items-center gap-1.5 text-[10px]">
+        <span class="text-[#f2f0ec]/55 w-7">${label}</span>
+        <div class="h-1 flex-1 bg-white/10 rounded overflow-hidden">
+          <div class="h-full bg-[#f59e0b]" style="width:${pct}%"></div>
+        </div>
+        <span class="font-mono-num text-[#f2f0ec]/70 w-6 text-right">${pct}</span>
+      </div>
+    `;
+  }
+
   private render(): void {
+    this.creditsEl.textContent = `${this.credits.toLocaleString()} CR`;
+
     this.vehicleList.innerHTML = '';
     for (const id of VEHICLE_ORDER) {
       const cfg = VEHICLE_CONFIGS[id];
@@ -138,21 +198,173 @@ export class Garage {
 
     const c = VEHICLE_CONFIGS[this.selectedId];
     const cust = this.customizations[this.selectedId];
+    const build = this.builds[this.selectedId];
+    const fx = computeUpgradeEffects(this.selectedId, build);
+    const tireSpec = VEHICLE_TIRE_SPECS[this.selectedId];
+    const equippedTire = TIRE_PROFILES[build.tireType];
+    const liveMassKg = Math.round(c.massKg + fx.addedMassKg);
+    const liveTorqueNm = Math.round(c.peakTorqueNm * fx.engineTorqueScale);
+    const livePowerHp = Math.round(c.powerHp * fx.engineTorqueScale);
+    const liveSpringKNm = ((c.wheels[0].springStiffness * fx.suspStiffnessScale) / 1000).toFixed(1);
 
     let tabBody = '';
     if (this.activeTab === 'specs') {
       const travelCm = Math.round((c.wheels[0].maxCompression + c.wheels[0].maxExtension) * 100);
-      const springKNm = (c.wheels[0].springStiffness / 1000).toFixed(1);
       const groundCm = Math.round(c.appearance.groundClearance * 100);
+      const totalUpgrades = UPGRADE_ORDER.reduce((sum, k) => sum + (build.upgrades[k] ?? 0), 0);
+      const maxUpgrades = UPGRADE_ORDER.reduce((sum, k) => sum + UPGRADE_CATALOG[this.selectedId][k].maxLevel, 0);
       tabBody = `
         <p class="text-xs leading-relaxed text-[#f2f0ec]/70 mb-4">${c.description}</p>
         <div class="grid grid-cols-3 gap-x-4 gap-y-3 py-3 border-y border-white/10 text-xs mb-4">
-          <div><div class="text-[#f2f0ec]/50">Weight</div><div class="font-mono-num font-semibold mt-0.5">${c.massKg.toLocaleString()} kg</div></div>
-          <div><div class="text-[#f2f0ec]/50">Peak Torque</div><div class="font-mono-num font-semibold mt-0.5">${c.peakTorqueNm} N·m</div></div>
+          <div><div class="text-[#f2f0ec]/50">Weight</div><div class="font-mono-num font-semibold mt-0.5">${liveMassKg.toLocaleString()} kg${fx.addedMassKg > 0 ? ` <span class="text-[#f59e0b]/80 text-[10px]">+${fx.addedMassKg}</span>` : ''}</div></div>
+          <div><div class="text-[#f2f0ec]/50">Peak Torque</div><div class="font-mono-num font-semibold mt-0.5">${liveTorqueNm} N·m</div></div>
           <div><div class="text-[#f2f0ec]/50">Drivetrain</div><div class="font-mono-num font-semibold mt-0.5">${c.drivetrainLabel} (${c.wheels.length}×${c.wheels.length})</div></div>
           <div><div class="text-[#f2f0ec]/50">Clearance</div><div class="font-mono-num font-semibold mt-0.5">${groundCm} cm</div></div>
           <div><div class="text-[#f2f0ec]/50">Susp. Travel</div><div class="font-mono-num font-semibold mt-0.5">${travelCm} cm</div></div>
-          <div><div class="text-[#f2f0ec]/50">Spring Rate</div><div class="font-mono-num font-semibold mt-0.5">${springKNm} kN/m</div></div>
+          <div><div class="text-[#f2f0ec]/50">Spring Rate</div><div class="font-mono-num font-semibold mt-0.5">${liveSpringKNm} kN/m</div></div>
+          <div><div class="text-[#f2f0ec]/50">Tire Setup</div><div class="font-mono-num font-semibold mt-0.5">${equippedTire.shortLabel} · ${build.axlePsi.join('/')} PSI</div></div>
+          <div><div class="text-[#f2f0ec]/50">Snorkel</div><div class="font-mono-num font-semibold mt-0.5">${fx.snorkelLiftM > 0 ? `+${Math.round(fx.snorkelLiftM * 100)} cm` : 'Stock'}</div></div>
+          <div><div class="text-[#f2f0ec]/50">Upgrades</div><div class="font-mono-num font-semibold mt-0.5">${totalUpgrades} / ${maxUpgrades}</div></div>
+        </div>
+      `;
+    } else if (this.activeTab === 'tires') {
+      const snap = this.damageSnapshots[this.selectedId];
+      const wheelsDmg = snap?.wheels ?? c.wheels.map((w) => ({ id: w.id, tireHealth: 1, suspensionHealth: 1, punctured: false, blownOut: false }));
+      const hasTireDamage = wheelsDmg.some((w) => w.tireHealth < 0.99 || w.punctured || w.blownOut);
+
+      tabBody = `
+        <div class="space-y-3 py-2.5 border-y border-white/10 mb-4 text-xs">
+          <div class="space-y-2">
+            ${TIRE_ORDER.map((tireId) => {
+              const profile = TIRE_PROFILES[tireId];
+              const equipped = build.tireType === tireId;
+              const owned = build.ownedTires.includes(tireId);
+              const affordable = this.credits >= profile.cost;
+              const btnLabel = equipped ? 'Equipped' : owned ? 'Install (Free)' : `Buy & Install (${profile.cost} CR)`;
+              const disabled = equipped || (!owned && !affordable);
+              return `
+                <div class="p-2.5 rounded border ${equipped ? 'bg-[#d97706]/12 border-[#f59e0b]/70' : 'bg-white/[0.03] border-white/10'}">
+                  <div class="flex items-start justify-between gap-2 mb-1">
+                    <div>
+                      <div class="font-semibold text-[#f2f0ec] flex items-center gap-1.5">
+                        ${profile.name}
+                        ${equipped ? '<span class="text-[9px] px-1.5 py-0.5 rounded bg-[#f59e0b] text-[#0e1012] font-bold uppercase tracking-wide">Active</span>' : owned ? '<span class="text-[9px] px-1.5 py-0.5 rounded bg-white/14 text-[#f2f0ec]/80 uppercase tracking-wide">Owned</span>' : ''}
+                      </div>
+                      <div class="text-[10px] text-[#f2f0ec]/60 leading-snug mt-0.5">${profile.summary}</div>
+                    </div>
+                    <button data-buy-tire="${tireId}" class="shrink-0 px-2.5 py-1.5 rounded text-[11px] font-semibold border transition-colors ${
+                      equipped
+                        ? 'bg-white/10 border-white/15 text-[#f2f0ec]/45 cursor-default'
+                        : owned
+                          ? 'bg-white/14 hover:bg-white/22 border-white/25 text-[#f2f0ec] cursor-pointer'
+                          : affordable
+                            ? 'bg-[#d97706] hover:bg-[#f59e0b] border-[#f59e0b] text-[#0e1012] cursor-pointer'
+                            : 'bg-white/6 border-white/10 text-[#f2f0ec]/35 cursor-not-allowed'
+                    }" ${disabled ? 'disabled' : ''}>${btnLabel}</button>
+                  </div>
+                  <div class="grid grid-cols-2 gap-x-3 gap-y-0.5 mt-1.5">
+                    ${this.renderRatingBar('Dirt', profile.ratings.dirt)}
+                    ${this.renderRatingBar('Mud', profile.ratings.mud)}
+                    ${this.renderRatingBar('Rock', profile.ratings.rock)}
+                    ${this.renderRatingBar('Eff', profile.ratings.efficiency)}
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+
+          <div class="pt-2 border-t border-white/10">
+            <div class="flex items-center justify-between mb-1.5">
+              <span class="text-[11px] font-semibold text-[#f2f0ec]/85">Tire Pressure (PSI)</span>
+              <div class="flex gap-1">
+                ${PRESSURE_PRESET_ORDER.map(
+                  (presetId) => `<button data-psi-preset="${presetId}" class="px-2 py-0.5 rounded text-[10px] font-medium bg-white/8 hover:bg-white/16 border border-white/14 text-[#f2f0ec]/85 cursor-pointer">${PRESSURE_PRESET_LABELS[presetId]}</button>`,
+                ).join('')}
+              </div>
+            </div>
+            <div class="space-y-2">
+              ${tireSpec.axleLabels
+                .map((label, idx) => {
+                  const val = build.axlePsi[idx] ?? tireSpec.defaultPsi;
+                  return `
+                    <div>
+                      <div class="flex justify-between text-[10px] mb-0.5">
+                        <span class="text-[#f2f0ec]/70">${label}</span>
+                        <span data-psi-val="${idx}" class="font-mono-num font-semibold text-[#f59e0b]">${val} PSI <span class="text-[#f2f0ec]/40 font-normal">(${tireSpec.minPsi}–${tireSpec.maxPsi})</span></span>
+                      </div>
+                      <input type="range" data-psi-slider="${idx}" min="${tireSpec.minPsi}" max="${tireSpec.maxPsi}" step="1" value="${val}" class="w-full h-1.5 accent-[#f59e0b] cursor-pointer" />
+                    </div>
+                  `;
+                })
+                .join('')}
+            </div>
+          </div>
+
+          <div class="pt-2 border-t border-white/10">
+            <div class="flex items-center justify-between text-[10px] mb-1">
+              <span class="text-[#f2f0ec]/55">Installed Tire Condition</span>
+              ${hasTireDamage ? '<span class="text-[#f59e0b]">Swapping tires preserves damage</span>' : '<span class="text-[#4ade80]/80">All tires healthy</span>'}
+            </div>
+            <div class="grid ${wheelsDmg.length > 4 ? 'grid-cols-3' : 'grid-cols-4'} gap-1.5">
+              ${wheelsDmg
+                .map((w) => {
+                  const pct = Math.round(w.tireHealth * 100);
+                  const badge = w.blownOut ? 'BLOWN' : w.punctured ? 'FLAT' : `${pct}%`;
+                  const tone = w.blownOut || w.punctured
+                    ? 'border-[#ef4444]/60 text-[#f87171] bg-[#ef4444]/10'
+                    : pct < 75
+                      ? 'border-[#f59e0b]/50 text-[#f59e0b] bg-[#f59e0b]/10'
+                      : 'border-white/12 text-[#f2f0ec]/75 bg-white/[0.03]';
+                  return `<div class="px-1.5 py-1 rounded border text-[10px] flex justify-between font-mono-num ${tone}"><span>${w.id}</span><span>${badge}</span></div>`;
+                })
+                .join('')}
+            </div>
+          </div>
+        </div>
+      `;
+    } else if (this.activeTab === 'upgrades') {
+      const catalog = UPGRADE_CATALOG[this.selectedId];
+      tabBody = `
+        <div class="space-y-2 py-2.5 border-y border-white/10 mb-4 text-xs">
+          ${UPGRADE_ORDER.map((cat) => {
+            const meta = catalog[cat];
+            const lvl = build.upgrades[cat] ?? 0;
+            const maxed = lvl >= meta.maxLevel;
+            const nextCost = getNextUpgradeCost(this.selectedId, build, cat);
+            const affordable = nextCost !== null && this.credits >= nextCost;
+            const nextBenefit = maxed ? meta.benefitLabels[meta.maxLevel - 1] : meta.benefitLabels[lvl];
+            const pips = Array.from({ length: meta.maxLevel })
+              .map((_, i) => `<span class="inline-block w-3.5 h-1.5 rounded-sm ${i < lvl ? 'bg-[#f59e0b]' : 'bg-white/14'}"></span>`)
+              .join('');
+
+            return `
+              <div class="p-2.5 rounded border bg-white/[0.03] border-white/10 flex items-center justify-between gap-3">
+                <div class="min-w-0 flex-1">
+                  <div class="flex items-center gap-2">
+                    <span class="font-semibold text-[#f2f0ec] truncate">${meta.name}</span>
+                    <div class="flex items-center gap-0.5 shrink-0">${pips}</div>
+                    <span class="text-[10px] font-mono-num text-[#f2f0ec]/50">${lvl}/${meta.maxLevel}</span>
+                  </div>
+                  <div class="text-[10px] text-[#f2f0ec]/70 mt-0.5">
+                    <span class="text-[#4ade80]/90">${maxed ? 'Active: ' : 'Next: '}${nextBenefit}</span>
+                    <span class="text-[#f2f0ec]/40"> · ${meta.tradeOff}</span>
+                  </div>
+                </div>
+                <button data-buy-upgrade="${cat}" class="shrink-0 px-2.5 py-1.5 rounded text-[11px] font-semibold border transition-colors ${
+                  maxed
+                    ? 'bg-white/8 border-white/12 text-[#f2f0ec]/40 cursor-default'
+                    : affordable
+                      ? 'bg-[#d97706] hover:bg-[#f59e0b] border-[#f59e0b] text-[#0e1012] cursor-pointer'
+                      : 'bg-white/6 border-white/10 text-[#f2f0ec]/35 cursor-not-allowed'
+                }" ${maxed || !affordable ? 'disabled' : ''}>
+                  ${maxed ? 'Maxed' : `${nextCost} CR`}
+                </button>
+              </div>
+            `;
+          }).join('')}
+          <div class="text-[10px] text-[#f2f0ec]/45 pt-1">
+            Upgrades persist per vehicle and do not repair existing mechanical or tire damage.
+          </div>
         </div>
       `;
     } else if (this.activeTab === 'condition') {
@@ -173,9 +385,10 @@ export class Garage {
       const mech = snap?.mechanical ?? { engine: 1, transmission: 1, drivetrain: 1, steering: 1, electrical: 1, steeringBiasRad: 0 };
       const wheels = snap?.wheels ?? c.wheels.map((w) => ({ id: w.id, tireHealth: 1, suspensionHealth: 1, punctured: false, blownOut: false }));
       const defaultWinch = buildWinchConfig(c);
+      const winchMult = 1 + fx.winchLevel * (this.selectedId === 'truck6x6' ? 0.12 : 0.14);
       const rec = this.recoverySnapshots[this.selectedId] ?? {
-        maxPullKN: defaultWinch.maxPullForceN / 1000,
-        cableMaxLenM: defaultWinch.cableMaxLength,
+        maxPullKN: (defaultWinch.maxPullForceN * winchMult) / 1000,
+        cableMaxLenM: Math.round(defaultWinch.cableMaxLength * (1 + fx.winchLevel * 0.08)),
         cableCondition: 1,
         cableBroken: false,
         motorCondition: 1,
@@ -264,18 +477,11 @@ export class Garage {
               </div>
             </div>
             <div>
-              <div class="text-[#f2f0ec]/60 mb-1">Tire Tread</div>
-              <div class="flex gap-1">
-                ${([
-                  ['all_terrain', 'AT'],
-                  ['mud_terrain', 'MT'],
-                  ['rock_crawler', 'RT'],
-                ] as Array<[TireType, string]>)
-                  .map(
-                    ([tt, lbl]) => `<button data-tt="${tt}" class="px-2 py-1.5 rounded text-[11px] font-medium flex-1 cursor-pointer border ${cust.tireType === tt ? 'bg-[#d97706] text-[#0e1012] border-[#f59e0b]' : 'bg-white/6 text-[#f2f0ec]/80 border-white/12'}">${lbl}</button>`,
-                  )
-                  .join('')}
-              </div>
+              <div class="text-[#f2f0ec]/60 mb-1">Equipped Tires</div>
+              <button id="gar-go-tires" class="w-full px-2.5 py-1.5 rounded text-[11px] font-medium flex items-center justify-between cursor-pointer border bg-white/6 hover:bg-white/12 text-[#f2f0ec]/85 border-white/14">
+                <span>${equippedTire.shortLabel} · ${build.axlePsi.join('/')} PSI</span>
+                <span class="text-[#f59e0b]">Tires →</span>
+              </button>
             </div>
           </div>
           <div class="grid grid-cols-2 gap-3">
@@ -312,11 +518,13 @@ export class Garage {
       `;
     } else {
       const ref = VEHICLE_CONFIGS[this.activeVehicleId];
+      const refFx = computeUpgradeEffects(this.activeVehicleId, this.builds[this.activeVehicleId]);
       const rows: Array<[string, string, string]> = [
-        ['Power', `${c.powerHp} HP`, `${ref.powerHp} HP`],
-        ['Torque', `${c.peakTorqueNm} N·m`, `${ref.peakTorqueNm} N·m`],
-        ['Weight', `${c.massKg} kg`, `${ref.massKg} kg`],
+        ['Power', `${livePowerHp} HP`, `${Math.round(ref.powerHp * refFx.engineTorqueScale)} HP`],
+        ['Torque', `${liveTorqueNm} N·m`, `${Math.round(ref.peakTorqueNm * refFx.engineTorqueScale)} N·m`],
+        ['Weight', `${liveMassKg} kg`, `${Math.round(ref.massKg + refFx.addedMassKg)} kg`],
         ['Wheels', `${c.wheels.length} (${c.drivetrainLabel})`, `${ref.wheels.length} (${ref.drivetrainLabel})`],
+        ['Tires', `${equippedTire.shortLabel} (${build.axlePsi.join('/')})`, `${TIRE_PROFILES[this.builds[this.activeVehicleId].tireType].shortLabel} (${this.builds[this.activeVehicleId].axlePsi.join('/')})`],
         ['Clearance', `${Math.round(c.appearance.groundClearance * 100)} cm`, `${Math.round(ref.appearance.groundClearance * 100)} cm`],
       ];
       tabBody = `
@@ -350,13 +558,15 @@ export class Garage {
           <h3 class="font-display text-3xl font-bold leading-none text-[#f2f0ec]">${c.name}</h3>
           <div class="text-xs text-[#f2f0ec]/60 mt-1">${c.className} · ${c.drivetrainLabel}</div>
         </div>
-        <span class="font-mono-num text-sm text-[#f59e0b] font-semibold">${c.powerHp} HP</span>
+        <span class="font-mono-num text-sm text-[#f59e0b] font-semibold">${livePowerHp} HP</span>
       </div>
 
-      <div class="flex items-center gap-1 p-1 bg-white/6 rounded mb-3 text-xs">
+      <div class="flex items-center gap-0.5 p-1 bg-white/6 rounded mb-3 text-[11px]">
         <button data-tab="specs" class="flex-1 py-1.5 rounded font-medium cursor-pointer ${this.activeTab === 'specs' ? 'bg-white/16 text-[#f2f0ec]' : 'text-[#f2f0ec]/60 hover:text-[#f2f0ec]'}">Specs</button>
+        <button data-tab="tires" class="flex-1 py-1.5 rounded font-medium cursor-pointer ${this.activeTab === 'tires' ? 'bg-white/16 text-[#f2f0ec]' : 'text-[#f2f0ec]/60 hover:text-[#f2f0ec]'}">Tires</button>
+        <button data-tab="upgrades" class="flex-1 py-1.5 rounded font-medium cursor-pointer ${this.activeTab === 'upgrades' ? 'bg-white/16 text-[#f2f0ec]' : 'text-[#f2f0ec]/60 hover:text-[#f2f0ec]'}">Upgrades</button>
         <button data-tab="condition" class="flex-1 py-1.5 rounded font-medium cursor-pointer ${this.activeTab === 'condition' ? 'bg-white/16 text-[#f2f0ec]' : 'text-[#f2f0ec]/60 hover:text-[#f2f0ec]'}">Repair${dmgBadge}</button>
-        <button data-tab="customize" class="flex-1 py-1.5 rounded font-medium cursor-pointer ${this.activeTab === 'customize' ? 'bg-white/16 text-[#f2f0ec]' : 'text-[#f2f0ec]/60 hover:text-[#f2f0ec]'}">Customize</button>
+        <button data-tab="customize" class="flex-1 py-1.5 rounded font-medium cursor-pointer ${this.activeTab === 'customize' ? 'bg-white/16 text-[#f2f0ec]' : 'text-[#f2f0ec]/60 hover:text-[#f2f0ec]'}">Look</button>
         <button data-tab="compare" class="flex-1 py-1.5 rounded font-medium cursor-pointer ${this.activeTab === 'compare' ? 'bg-white/16 text-[#f2f0ec]' : 'text-[#f2f0ec]/60 hover:text-[#f2f0ec]'}">Compare</button>
       </div>
 
@@ -369,8 +579,51 @@ export class Garage {
 
     this.specContainer.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.activeTab = btn.dataset.tab as 'specs' | 'condition' | 'customize' | 'compare';
+        this.activeTab = btn.dataset.tab as GarageTab;
         this.render();
+      });
+    });
+
+    const goTiresBtn = this.specContainer.querySelector<HTMLButtonElement>('#gar-go-tires');
+    if (goTiresBtn) {
+      goTiresBtn.addEventListener('click', () => {
+        this.activeTab = 'tires';
+        this.render();
+      });
+    }
+
+    this.specContainer.querySelectorAll<HTMLButtonElement>('[data-buy-tire]').forEach((btn) => {
+      if (btn.disabled) return;
+      btn.addEventListener('click', () => {
+        this.callbacks.onSelectOrBuyTire(this.selectedId, btn.dataset.buyTire as TireType);
+      });
+    });
+
+    this.specContainer.querySelectorAll<HTMLButtonElement>('[data-psi-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.callbacks.onApplyPressurePreset(this.selectedId, btn.dataset.psiPreset as PressurePresetId);
+      });
+    });
+
+    this.specContainer.querySelectorAll<HTMLInputElement>('[data-psi-slider]').forEach((input) => {
+      const idx = parseInt(input.dataset.psiSlider!, 10);
+      const valSpan = this.specContainer.querySelector<HTMLElement>(`[data-psi-val="${idx}"]`);
+      input.addEventListener('input', () => {
+        const psi = parseInt(input.value, 10);
+        if (valSpan) {
+          valSpan.innerHTML = `${psi} PSI <span class="text-[#f2f0ec]/40 font-normal">(${tireSpec.minPsi}–${tireSpec.maxPsi})</span>`;
+        }
+      });
+      input.addEventListener('change', () => {
+        const psi = parseInt(input.value, 10);
+        this.callbacks.onSetAxlePsi(this.selectedId, idx, psi);
+      });
+    });
+
+    this.specContainer.querySelectorAll<HTMLButtonElement>('[data-buy-upgrade]').forEach((btn) => {
+      if (btn.disabled) return;
+      btn.addEventListener('click', () => {
+        this.callbacks.onBuyUpgrade(this.selectedId, btn.dataset.buyUpgrade as UpgradeCategory);
       });
     });
 
@@ -392,9 +645,6 @@ export class Garage {
     });
     this.specContainer.querySelectorAll<HTMLButtonElement>('[data-ws]').forEach((b) => {
       b.addEventListener('click', () => emitCust({ wheelStyle: b.dataset.ws as WheelStyle }));
-    });
-    this.specContainer.querySelectorAll<HTMLButtonElement>('[data-tt]').forEach((b) => {
-      b.addEventListener('click', () => emitCust({ tireType: b.dataset.tt as TireType }));
     });
     this.specContainer.querySelectorAll<HTMLButtonElement>('[data-ra]').forEach((b) => {
       b.addEventListener('click', () => emitCust({ roofAccessory: b.dataset.ra as RoofAccessory }));

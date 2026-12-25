@@ -91,6 +91,8 @@ export interface AttachResult {
 
 export class WinchSystem {
   public readonly config: WinchConfig;
+  private readonly baseConfig: WinchConfig;
+  public upgradeLevel = 0;
 
   public activeEnd: WinchEnd = 'front';
   public anchor: RecoveryAnchor | null = null;
@@ -125,8 +127,26 @@ export class WinchSystem {
   private cooldownTimer = 0;
   private failMessageTimer = 0;
 
-  constructor(vehicleConfig: VehicleConfig) {
-    this.config = buildWinchConfig(vehicleConfig);
+  constructor(private readonly vehicleConfig: VehicleConfig) {
+    this.baseConfig = buildWinchConfig(vehicleConfig);
+    this.config = {
+      ...this.baseConfig,
+      frontAttachLocal: { ...this.baseConfig.frontAttachLocal },
+      rearAttachLocal: { ...this.baseConfig.rearAttachLocal },
+    };
+  }
+
+  applyUpgradeLevel(level: number): void {
+    const lv = Math.max(0, Math.min(3, Math.floor(Number.isFinite(level) ? level : 0)));
+    this.upgradeLevel = lv;
+    const isTruck = this.vehicleConfig.id === 'truck6x6';
+    const pullStep = isTruck ? 0.12 : 0.14;
+    const speedStep = isTruck ? 0.08 : 0.1;
+    const lenStep = isTruck ? 2.5 : 2.0;
+    this.config.maxPullForceN = Math.round(this.baseConfig.maxPullForceN * (1 + lv * pullStep));
+    this.config.cableBreakStrengthN = Math.round(this.baseConfig.cableBreakStrengthN * (1 + lv * (pullStep * 0.92)));
+    this.config.reelSpeedMs = Number((this.baseConfig.reelSpeedMs * (1 + lv * speedStep)).toFixed(2));
+    this.config.cableMaxLength = this.baseConfig.cableMaxLength + lv * lenStep;
   }
 
   setCustomAttachOffset(offset: { x: number; y: number; z: number } | null): void {

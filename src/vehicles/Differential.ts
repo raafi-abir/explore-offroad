@@ -10,12 +10,14 @@ export class Differential {
     omegaLeft: number,
     omegaRight: number,
     limitSlipStrength = 0.35,
+    lockGain = 1.0,
   ): { left: number; right: number } {
     const half = axleTorque * 0.5;
     if (this.locked) {
       // Locked diff forces equal speed via corrective torque transfer
       const diff = omegaLeft - omegaRight;
-      const lockTransfer = Math.max(-Math.abs(half) * 0.85, Math.min(Math.abs(half) * 0.85, diff * 180));
+      const cap = Math.abs(half) * Math.min(0.95, 0.85 * Math.max(1, lockGain * 0.9));
+      const lockTransfer = Math.max(-cap, Math.min(cap, diff * 180 * lockGain));
       return {
         left: half - lockTransfer,
         right: half + lockTransfer,

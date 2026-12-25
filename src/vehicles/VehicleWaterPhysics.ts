@@ -157,9 +157,11 @@ export class VehicleWaterState {
   private readonly _pWx: Float32Array;
   private readonly _pWy: Float32Array;
   private readonly _pWz: Float32Array;
+  private readonly baseIntakeLocalY: number;
 
   constructor(public readonly config: VehicleConfig) {
     this.spec = buildVehicleWaterSpec(config);
+    this.baseIntakeLocalY = this.spec.intakeLocalY;
     const n = this.spec.points.length;
     this.pointSubmerged = new Float32Array(n);
     this._pFx = new Float32Array(n);
@@ -168,6 +170,11 @@ export class VehicleWaterState {
     this._pWx = new Float32Array(n);
     this._pWy = new Float32Array(n);
     this._pWz = new Float32Array(n);
+  }
+
+  setSnorkelLiftMeters(liftM: number): void {
+    const safe = Math.max(0, Math.min(0.85, Number.isFinite(liftM) ? liftM : 0));
+    this.spec.intakeLocalY = this.baseIntakeLocalY + safe;
   }
 
   reset(): void {

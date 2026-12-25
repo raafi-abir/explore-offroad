@@ -28,6 +28,14 @@ import { VehicleFactory } from '../vehicles/VehicleFactory';
 import { VehicleDamage, type DamageSnapshot } from '../vehicles/VehicleDamage';
 import { applyVisualDamageToRig } from '../vehicles/VehicleDamageVisuals';
 import { RecoveryAnchorRegistry, type RecoveryAnchor } from '../vehicles/RecoveryAnchors';
+import { TIRE_PROFILES, PRESSURE_PRESET_LABELS } from '../vehicles/TireConfig';
+import {
+  applyPressurePreset,
+  purchaseOrSelectTire,
+  purchaseUpgrade,
+  setAxlePressure,
+  UPGRADE_CATALOG,
+} from '../vehicles/UpgradeSystem';
 import { AudioManager } from '../audio/AudioManager';
 import { CameraManager } from '../camera/CameraManager';
 import { InputManager } from '../controls/InputManager';
@@ -121,6 +129,7 @@ export class Game {
     this.state.completedMissions = saved.completedMissions;
     this.state.discoveredCheckpoints = saved.discoveredCheckpoints;
     this.state.customizations = saved.customizations;
+    this.state.builds = saved.builds;
     this.state.settings = saved.settings;
   }
 
@@ -265,7 +274,10 @@ export class Game {
       this.garagePreviewMesh = null;
     }
     const cfg = VEHICLE_CONFIGS[vehicleId];
-    const cust = this.state.customizations[vehicleId];
+    const cust = {
+      ...this.state.customizations[vehicleId],
+      tireType: this.state.builds[vehicleId].tireType,
+    };
     const rig = VehicleFactory.build(cfg, false, cust);
     const snap = this.damageSnapshots[vehicleId];
     if (snap && snap.overallCondition < 0.999) {
@@ -312,12 +324,79 @@ export class Game {
         this.showGaragePreview(id);
       },
       onCustomizationChange: (id, cust) => {
-        this.state.customizations[id] = cust;
+        this.state.customizations[id] = {
+          ...cust,
+          tireType: this.state.builds[id].tireType,
+        };
         this.showGaragePreview(id);
         if (id === this.state.vehicleId) {
           this.vehicleCustDirty = true;
         }
         this.progression.persist();
+      },
+      onSelectOrBuyTire: (id, tireType) => {
+        const build = this.state.builds[id];
+        const res = purchaseOrSelectTire(id, build, tireType, this.state.credits);
+        if (!res.ok) {
+          if (res.reason === 'insufficient_credits') {
+            this.hud.showToast(`Need ${res.cost} CR for ${TIRE_PROFILES[tireType].name}`);
+          }
+          return;
+        }
+        this.state.credits = res.newCredits;
+        this.state.customizations[id] = {
+          ...this.state.customizations[id],
+          tireType: build.tireType,
+        };
+        if (id === this.state.vehicleId && this.vehicle) {
+          // Live update without rebuilding geometry or clearing existing tire damage
+          this.vehicle.applyBuild(build);
+          this.saveActiveDamageSnapshot();
+        }
+        this.progression.persist();
+        this.showGaragePreview(id);
+        this.garageUI.updateBuild(this.state.builds, this.state.credits, this.damageSnapshots, this.recoverySnapshots);
+        const label = TIRE_PROFILES[tireType].name;
+        this.hud.showToast(res.cost > 0 ? `Purchased ${label} (-${res.cost} CR)` : `Installed ${label}`);
+      },
+      onSetAxlePsi: (id, axleIndex, psi) => {
+        const build = this.state.builds[id];
+        const applied = setAxlePressure(id, build, axleIndex, psi);
+        if (id === this.state.vehicleId && this.vehicle) {
+          this.vehicle.applyBuild(build);
+        }
+        this.progression.persist();
+        this.garageUI.updateBuild(this.state.builds, this.state.credits);
+        this.hud.showToast(`Axle ${axleIndex + 1} set to ${applied} PSI`);
+      },
+      onApplyPressurePreset: (id, presetId) => {
+        const build = this.state.builds[id];
+        applyPressurePreset(id, build, presetId);
+        if (id === this.state.vehicleId && this.vehicle) {
+          this.vehicle.applyBuild(build);
+        }
+        this.progression.persist();
+        this.garageUI.updateBuild(this.state.builds, this.state.credits);
+        this.hud.showToast(`${PRESSURE_PRESET_LABELS[presetId]} pressure preset (${build.axlePsi.join('/')} PSI)`);
+      },
+      onBuyUpgrade: (id, category) => {
+        const build = this.state.builds[id];
+        const res = purchaseUpgrade(id, build, category, this.state.credits);
+        if (!res.ok) {
+          if (res.reason === 'insufficient_credits') {
+            this.hud.showToast(`Need ${res.cost} CR for upgrade`);
+          }
+          return;
+        }
+        this.state.credits = res.newCredits;
+        if (id === this.state.vehicleId && this.vehicle) {
+          this.vehicle.applyBuild(build);
+          this.saveActiveDamageSnapshot();
+        }
+        this.progression.persist();
+        this.garageUI.updateBuild(this.state.builds, this.state.credits, this.damageSnapshots, this.recoverySnapshots);
+        const meta = UPGRADE_CATALOG[id][category];
+        this.hud.showToast(`${meta.name} Lv ${build.upgrades[category]} (-${res.cost} CR)`);
       },
       onRepairVehicle: (id) => {
         this.repairVehicle(id);
@@ -557,6 +636,7 @@ export class Game {
         this.state.vehicleId,
         this.state.vehicleId,
         this.state.customizations,
+        this.state.builds,
         this.damageSnapshots,
         this.state.credits,
         this.recoverySnapshots,
@@ -721,6 +801,11 @@ export class Game {
 
     const cfg = VEHICLE_CONFIGS[vehicleId];
     const spawn = this.world.getSpawnPoint();
+    const activeBuild = this.state.builds[vehicleId];
+    this.state.customizations[vehicleId] = {
+      ...this.state.customizations[vehicleId],
+      tireType: activeBuild.tireType,
+    };
     this.vehicle = new Vehicle(
       cfg,
       this.physics,
@@ -733,6 +818,7 @@ export class Game {
       this.world.deformation,
       this.world.waterVolume,
       this.world.anchorRegistry,
+      activeBuild,
     );
     this.setWinchMode(false);
     this.prevEngineStalled = false;

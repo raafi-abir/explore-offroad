@@ -40,6 +40,7 @@ export class Wheel {
   public staticDeflection = 0; // elastic rubber contact-patch deflection (m) for static hold
   public rutDepth = 0;
   public compaction = 0;
+  public tirePsi = 32; // independent per-wheel tire pressure (PSI)
 
   constructor(public readonly config: WheelMountConfig) {
     this.suspension = new Suspension(

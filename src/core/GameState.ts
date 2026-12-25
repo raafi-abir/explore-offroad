@@ -8,6 +8,7 @@ import {
   type VehicleCustomization,
   type VehicleId,
 } from '../config/GameConfig';
+import { createDefaultVehicleBuild, type VehicleBuildState } from '../vehicles/UpgradeSystem';
 
 export interface WheelTelemetry {
   id: string;
@@ -112,6 +113,7 @@ export interface GameState {
   vehicleId: VehicleId;
   garagePreviewVehicleId: VehicleId;
   customizations: Record<VehicleId, VehicleCustomization>;
+  builds: Record<VehicleId, VehicleBuildState>;
   cameraMode: CameraMode;
   settings: GameSettings;
   credits: number;
@@ -139,6 +141,11 @@ export function createInitialGameState(): GameState {
       pickup: { ...DEFAULT_CUSTOMIZATIONS.pickup },
       suv: { ...DEFAULT_CUSTOMIZATIONS.suv },
       truck6x6: { ...DEFAULT_CUSTOMIZATIONS.truck6x6 },
+    },
+    builds: {
+      pickup: createDefaultVehicleBuild('pickup'),
+      suv: createDefaultVehicleBuild('suv'),
+      truck6x6: createDefaultVehicleBuild('truck6x6'),
     },
     cameraMode: 'chase',
     settings: {
