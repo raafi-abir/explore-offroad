@@ -7,6 +7,9 @@ import { VehicleFactory, type VehicleVisualRig } from './VehicleFactory';
 import { VehicleDamage, type SuspensionDamageModifiers, type TireDamageModifiers } from './VehicleDamage';
 import { applyVisualDamageToRig, updateDamagedLightOutputs } from './VehicleDamageVisuals';
 import { VehicleWaterState } from './VehicleWaterPhysics';
+import { WinchSystem, type WinchEventResult } from './WinchSystem';
+import { RecoveryBoardManager } from './RecoveryBoards';
+import type { RecoveryAnchorRegistry } from './RecoveryAnchors';
 import {
   computeWheelSubmergedFraction,
   createWaterSample,
@@ -83,6 +86,8 @@ export class Vehicle {
   public readonly visual: VehicleVisualRig;
   public readonly damage: VehicleDamage;
   public readonly waterState: VehicleWaterState;
+  public readonly winch: WinchSystem;
+  public readonly recoveryBoards = new RecoveryBoardManager();
   private readonly waterVolume: WaterVolume;
 
   public throttle = 0;
@@ -106,6 +111,7 @@ export class Vehicle {
 
   public onGearShift?: (from: number, to: number) => void;
   public onRolloverChanged?: (rolled: boolean) => void;
+  public onWinchEvent?: (evt: WinchEventResult) => void;
 
   // Underbody skidplate / bellypan / differential contact state (updated every 120 Hz step)
   public underbodyContact = false;
@@ -124,10 +130,12 @@ export class Vehicle {
     customization?: VehicleCustomization,
     private readonly terrainDeformation?: TerrainDeformationField,
     waterVolume?: WaterVolume,
+    public readonly anchorRegistry?: RecoveryAnchorRegistry,
   ) {
     this.spawnPos.set(spawnX, spawnY, spawnZ);
     this.spawnYaw = spawnYaw;
     this.waterState = new VehicleWaterState(config);
+    this.winch = new WinchSystem(config);
     this.waterVolume = waterVolume ?? new WaterVolume(surfaces.getWaterLevel(), surfaces.getWaterLevel() > -100);
 
     const R = physics.RAPIER;
@@ -239,6 +247,7 @@ export class Vehicle {
   }
 
   recover(terrainHeightFn?: (x: number, z: number) => number): void {
+    this.winch.detach();
     const t = this.body.translation();
     const fwd = this.getForwardVector(new THREE.Vector3());
     const yaw = Math.atan2(-fwd.x, -fwd.z);
@@ -249,6 +258,8 @@ export class Vehicle {
   repair(): void {
     this.damage.repairAll();
     this.waterState.reset();
+    this.winch.repair();
+    this.recoveryBoards.retrieveAll();
     applyVisualDamageToRig(this.visual, this.damage, 0);
     this.damage.visualDirty = false;
   }
@@ -648,7 +659,8 @@ export class Vehicle {
         // Step 2: road traction reaction torque (passive constraint pulling wheel toward groundTargetOmega).
         // Clamped so it can NEVER overshoot groundTargetOmega (eliminates low-speed stiff-inertia oscillation).
         const tractionFx = wheel.forces.fx + Math.sign(vLong) * wheel.forces.rollingResistanceForce;
-        const maxRoadDelta = (Math.abs(tractionFx * wc.radius) * 0.65 / wheel.wheelInertia) * dt;
+        const reactionGain = Math.abs(driveT) > 40 ? 0.34 : 0.65;
+        const maxRoadDelta = (Math.abs(tractionFx * wc.radius) * reactionGain / wheel.wheelInertia) * dt;
         const omegaDiff = groundTargetOmega - nextOmega;
         if (Math.abs(omegaDiff) <= maxRoadDelta) {
           nextOmega = groundTargetOmega;
@@ -690,17 +702,23 @@ export class Vehicle {
         wheel.staticDeflection *= Math.max(0, 1 - 24 * dt);
       }
 
-      // Compute combined-slip Pacejka tire forces coupled with soil rut depth, compaction, wetness & wheel damage
+      // Compute combined-slip Pacejka tire forces coupled with soil rut depth, compaction, wetness,
+      // wheel damage, and deployable off-road recovery board grip boost
       this.damage.getTireModifiers(i, _tireDmgMods);
       const effRadius = wc.radius * _tireDmgMods.radiusScale;
+      const boardBoost = this.recoveryBoards.getTractionBoostAt(
+        wheel.contactPoint.x,
+        wheel.contactPoint.y,
+        wheel.contactPoint.z,
+      );
       wheel.tireModel.computeForces(
         normalForce,
         vLong,
         vLat,
         wheel.omega,
         effRadius,
-        this.config.tireLongGrip * _tireDmgMods.gripScale,
-        this.config.tireLatGrip * _tireDmgMods.gripScale,
+        this.config.tireLongGrip * _tireDmgMods.gripScale * boardBoost,
+        this.config.tireLatGrip * _tireDmgMods.gripScale * (boardBoost > 1 ? 1.15 : 1),
         wheel.surface,
         wheel.forces,
         holdStatic,
@@ -744,8 +762,9 @@ export class Vehicle {
         }
       } else if (wheel.surface.sinkDrag > 0.1) {
         const speedMag = Math.hypot(_ptVel.x, _ptVel.z);
-        viscousDragX = -_ptVel.x * speedMag * wheel.surface.sinkDrag * 18;
-        viscousDragZ = -_ptVel.z * speedMag * wheel.surface.sinkDrag * 18;
+        const sinkScale = boardBoost > 1 ? 0.3 : 1.0;
+        viscousDragX = -_ptVel.x * speedMag * wheel.surface.sinkDrag * 18 * sinkScale;
+        viscousDragZ = -_ptVel.z * speedMag * wheel.surface.sinkDrag * 18 * sinkScale;
       }
 
       // Apply longitudinal + lateral tire force slightly above contact patch (reduces unrealistic vault flips)
@@ -817,6 +836,34 @@ export class Vehicle {
       }
 
       this.waterState.stepExposure(dt, Math.hypot(lvW.x, lvW.z), this.damage);
+    }
+
+    // Phase 3d: Spring-damper winch cable forces (independent of throttle & engine stall)
+    {
+      const lvW = this.body.linvel();
+      const avW = this.body.angvel();
+      const winchEvt = this.winch.step(
+        dt,
+        _currPos.x,
+        _currPos.y,
+        _currPos.z,
+        _currQuat.x,
+        _currQuat.y,
+        _currQuat.z,
+        _currQuat.w,
+        lvW.x,
+        lvW.y,
+        lvW.z,
+        avW.x,
+        avW.y,
+        avW.z,
+        (fx, fy, fz, px, py, pz) => {
+          this.body.addForceAtPoint({ x: fx, y: fy, z: fz }, { x: px, y: py, z: pz }, true);
+        },
+      );
+      if (winchEvt.cableBroke || winchEvt.anchorFailed || winchEvt.overheatedNow) {
+        this.onWinchEvent?.(winchEvt);
+      }
     }
 
     // Phase 3b: Underbody skidplate / bellypan / differential contact against deformed soil & center berms
@@ -1047,6 +1094,7 @@ export class Vehicle {
   }
 
   dispose(): void {
+    this.winch.detach();
     this.physics.world.removeCollider(this.collider, false);
     this.physics.world.removeRigidBody(this.body);
   }

@@ -27,6 +27,7 @@ import { VEHICLE_CONFIGS } from '../vehicles/VehicleConfig';
 import { VehicleFactory } from '../vehicles/VehicleFactory';
 import { VehicleDamage, type DamageSnapshot } from '../vehicles/VehicleDamage';
 import { applyVisualDamageToRig } from '../vehicles/VehicleDamageVisuals';
+import { RecoveryAnchorRegistry, type RecoveryAnchor } from '../vehicles/RecoveryAnchors';
 import { AudioManager } from '../audio/AudioManager';
 import { CameraManager } from '../camera/CameraManager';
 import { InputManager } from '../controls/InputManager';
@@ -36,7 +37,7 @@ import { RecoverySystem } from '../gameplay/RecoverySystem';
 import { CheckpointManager } from '../gameplay/CheckpointManager';
 import { MissionManager, type MissionDefinition } from '../gameplay/MissionManager';
 import { MainMenu } from '../ui/MainMenu';
-import { Garage } from '../ui/Garage';
+import { Garage, type RecoveryEquipmentSnapshot } from '../ui/Garage';
 import { HUD } from '../ui/HUD';
 import { MissionUI } from '../ui/MissionUI';
 import { Settings } from '../ui/Settings';
@@ -81,6 +82,14 @@ export class Game {
   private manualHeadlights: boolean | null = null;
   private prevEngineStalled = false;
   private damageSnapshots: Partial<Record<VehicleId, DamageSnapshot>> = {};
+  private recoverySnapshots: Partial<Record<VehicleId, RecoveryEquipmentSnapshot>> = {};
+  private winchMode = false;
+  private winchTargetAnchor: RecoveryAnchor | null = null;
+  private winchTargetValid = false;
+  private winchTargetDist = 0;
+  private winchCandidateIdx = 0;
+  private readonly winchAnchorScratch: RecoveryAnchor[] = [];
+  private readonly winchNearbyScratch: RecoveryAnchor[] = [];
 
   private mainMenu!: MainMenu;
   private garageUI!: Garage;
@@ -423,6 +432,31 @@ export class Game {
       this.progression.persist();
       this.hud.showToast(this.state.settings.showPerfOverlay ? 'Diagnostics ON' : 'Diagnostics OFF');
     };
+    this.input.onWinchToggle = () => {
+      if (this.state.screen === 'playing' && this.cameraManager.getMode() !== 'free') {
+        this.setWinchMode(!this.winchMode);
+      }
+    };
+    this.input.onBoardToggle = () => {
+      if (this.state.screen === 'playing' && this.cameraManager.getMode() !== 'free') {
+        this.toggleRecoveryBoard();
+      }
+    };
+    this.input.onWinchEndToggle = () => {
+      if (!this.vehicle || !this.winchMode) return;
+      if (this.vehicle.winch.attached) {
+        this.hud.showToast('Detach cable before switching front/rear');
+        return;
+      }
+      this.vehicle.winch.activeEnd = this.vehicle.winch.activeEnd === 'front' ? 'rear' : 'front';
+      this.winchCandidateIdx = 0;
+      this.winchTargetAnchor = null;
+      this.hud.showToast(`Winch end: ${this.vehicle.winch.activeEnd.toUpperCase()}`);
+    };
+    this.input.onWinchCycleAnchor = () => {
+      if (!this.vehicle || !this.winchMode || this.vehicle.winch.attached) return;
+      this.cycleWinchAnchor();
+    };
 
     this.events.on('impact', ({ intensity, point, material, deltaSpeed, impulseNs, localDir, localPos }) => {
       this.cameraManager.addShake(intensity);
@@ -514,6 +548,7 @@ export class Game {
     this.sceneManager.missionGroup.visible = !inGarage;
 
     if (inGarage) {
+      this.setWinchMode(false);
       this.saveActiveDamageSnapshot();
       this.lighting.setGarageMode(true, this.renderer.instance);
       this.state.garagePreviewVehicleId = this.state.vehicleId;
@@ -524,6 +559,7 @@ export class Game {
         this.state.customizations,
         this.damageSnapshots,
         this.state.credits,
+        this.recoverySnapshots,
       );
     } else {
       if (this.vehicleCustDirty) {
@@ -552,10 +588,12 @@ export class Game {
       this.settingsModalMode = 'settings';
       this.settingsUI.openSettings(this.state.settings);
     } else if (screen === 'paused') {
+      this.setWinchMode(false);
       this.settingsModalMode = 'pause';
       this.hud.show();
       this.settingsUI.openPause();
     } else if (screen === 'mission_complete') {
+      this.setWinchMode(false);
       this.hud.show();
     }
   }
@@ -581,12 +619,22 @@ export class Game {
     } else {
       delete this.damageSnapshots[this.state.vehicleId];
     }
+    this.recoverySnapshots[this.state.vehicleId] = {
+      maxPullKN: this.vehicle.winch.config.maxPullForceN / 1000,
+      cableMaxLenM: this.vehicle.winch.config.cableMaxLength,
+      cableCondition: this.vehicle.winch.cableCondition,
+      cableBroken: this.vehicle.winch.cableBroken,
+      motorCondition: this.vehicle.winch.motorCondition,
+      boardsAvailable: this.vehicle.recoveryBoards.getAvailableCount(),
+      boardsMax: this.vehicle.recoveryBoards.maxBoards,
+    };
   }
 
   private repairVehicle(id: VehicleId): void {
     const cfg = VEHICLE_CONFIGS[id];
     const cust = this.state.customizations[id];
     const existingSnap = this.damageSnapshots[id];
+    const recSnap = this.recoverySnapshots[id];
     let cost = 0;
 
     if (id === this.state.vehicleId && this.vehicle) {
@@ -597,7 +645,17 @@ export class Game {
       cost = tmp.getRepairCost();
     }
 
-    if (cost <= 0 && (!existingSnap || existingSnap.overallCondition >= 0.999)) {
+    const winchNeedsRepair = !!(
+      recSnap && (recSnap.cableBroken || recSnap.cableCondition < 0.99 || recSnap.motorCondition < 0.99)
+    );
+    if (winchNeedsRepair && recSnap) {
+      const winchWear = recSnap.cableBroken
+        ? 0.35
+        : (1 - recSnap.cableCondition) * 0.25 + (1 - recSnap.motorCondition) * 0.2;
+      cost += Math.max(25, Math.round((winchWear * 180) / 5) * 5);
+    }
+
+    if (cost <= 0 && !winchNeedsRepair && (!existingSnap || existingSnap.overallCondition >= 0.999)) {
       return;
     }
 
@@ -610,10 +668,16 @@ export class Game {
     delete this.damageSnapshots[id];
     if (id === this.state.vehicleId && this.vehicle) {
       this.vehicle.repair();
+      this.saveActiveDamageSnapshot();
+    } else if (recSnap) {
+      recSnap.cableBroken = false;
+      recSnap.cableCondition = 1;
+      recSnap.motorCondition = 1;
+      recSnap.boardsAvailable = recSnap.boardsMax;
     }
 
     this.showGaragePreview(id);
-    this.garageUI.updateCondition(this.damageSnapshots, this.state.credits);
+    this.garageUI.updateCondition(this.damageSnapshots, this.state.credits, this.recoverySnapshots);
     this.events.emit('vehicleRepaired', { vehicleId: id });
     this.hud.showToast(paid && cost > 0 ? `${cfg.name} repaired (-${cost} CR)` : `${cfg.name} field-repaired`);
   }
@@ -668,7 +732,9 @@ export class Game {
       this.state.customizations[vehicleId],
       this.world.deformation,
       this.world.waterVolume,
+      this.world.anchorRegistry,
     );
+    this.setWinchMode(false);
     this.prevEngineStalled = false;
     const snap = this.damageSnapshots[vehicleId];
     if (snap && snap.overallCondition < 0.999) {
@@ -681,6 +747,24 @@ export class Game {
         this.hud.showToast('Rolled over — Mission requires clean balance. Restarting...');
         this.startMission(this.missions.activeMission);
       }
+    };
+    this.vehicle.onWinchEvent = (evt) => {
+      if (!this.vehicle) return;
+      const ax = this.vehicle.winch.attachWorldX;
+      const ay = this.vehicle.winch.attachWorldY;
+      const az = this.vehicle.winch.attachWorldZ;
+      if (evt.cableBroke) {
+        this.weather.emitSparks(ax, ay, az, 16, 6.2);
+        this.audio.playImpact(0.95, this.state.settings.audio.effectsVolume, 'metal', true);
+        this.hud.showToast('Winch cable snapped! Repair in Garage');
+      } else if (evt.anchorFailed) {
+        this.weather.emitBurst(ax, ay, az, 0x6b4f35, 10, 4.0);
+        this.audio.playImpact(0.75, this.state.settings.audio.effectsVolume, 'wood', true);
+        this.hud.showToast('Anchor gave way!');
+      } else if (evt.overheatedNow) {
+        this.hud.showToast('Winch motor overheated — cooling down');
+      }
+      this.saveActiveDamageSnapshot();
     };
     this.sceneManager.vehicleGroup.add(this.vehicle.group);
     this.controller.reset();
@@ -706,6 +790,9 @@ export class Game {
     this.checkpoints.setCheckpoints(mission.checkpoints, (x, z) => this.world.getHeightAt(x, z));
 
     const startY = this.world.getHeightAt(mission.start.x, mission.start.z);
+    this.setWinchMode(false);
+    this.vehicle?.winch.detach();
+    this.vehicle?.recoveryBoards.retrieveAll();
     this.vehicle?.teleport(mission.start.x, startY + 1.55, mission.start.z, mission.start.yaw);
     this.weather.resetMarks();
 
@@ -737,6 +824,9 @@ export class Game {
 
   private cycleCamera(): void {
     const mode = this.cameraManager.cycleMode();
+    if (mode === 'free') {
+      this.setWinchMode(false);
+    }
     this.input.clearJustPressed();
     this.state.cameraMode = mode;
     this.hud.showToast(`Camera: ${mode.charAt(0).toUpperCase() + mode.slice(1)}`);
@@ -776,6 +866,153 @@ export class Game {
     this.hud.showToast('Vehicle recovered');
   }
 
+  private setWinchMode(active: boolean): void {
+    this.winchMode = active;
+    this.input.winchModeActive = active;
+    if (!active) {
+      this.winchTargetAnchor = null;
+      this.winchTargetValid = false;
+      this.winchTargetDist = 0;
+      if (this.vehicle) {
+        this.vehicle.winch.stop();
+      }
+    } else if (this.vehicle) {
+      this.winchCandidateIdx = 0;
+      this.updateWinchTargeting();
+      this.hud.showToast('Winch mode ON (E hook · W/S reel · Q release)');
+    }
+  }
+
+  private cycleWinchAnchor(): void {
+    if (!this.vehicle) return;
+    this.vehicle.getPosition(_vPos);
+    this.vehicle.getQuaternion(_vQuat);
+    this.vehicle.winch.computeWorldAttachPoint(_vPos.x, _vPos.y, _vPos.z, _vQuat.x, _vQuat.y, _vQuat.z, _vQuat.w);
+    this.world.anchorRegistry.queryNearby(
+      this.vehicle.winch.attachWorldX,
+      this.vehicle.winch.attachWorldZ,
+      this.vehicle.winch.config.cableMaxLength + 6,
+      this.winchAnchorScratch,
+    );
+    if (this.winchAnchorScratch.length === 0) {
+      this.winchTargetAnchor = null;
+      this.hud.showToast('No recovery anchors nearby');
+      return;
+    }
+    this.winchCandidateIdx = (this.winchCandidateIdx + 1) % this.winchAnchorScratch.length;
+    this.winchTargetAnchor = this.winchAnchorScratch[this.winchCandidateIdx];
+  }
+
+  private updateWinchTargeting(): void {
+    if (!this.vehicle || !this.winchMode) {
+      this.winchTargetAnchor = null;
+      this.winchTargetValid = false;
+      this.winchTargetDist = 0;
+      return;
+    }
+    const winch = this.vehicle.winch;
+    this.vehicle.getPosition(_vPos);
+    this.vehicle.getQuaternion(_vQuat);
+    this.vehicle.getForwardVector(_vFwd);
+    winch.computeWorldAttachPoint(_vPos.x, _vPos.y, _vPos.z, _vQuat.x, _vQuat.y, _vQuat.z, _vQuat.w);
+
+    if (winch.attached && winch.anchor) {
+      this.winchTargetAnchor = winch.anchor;
+      this.winchTargetValid = true;
+      this.winchTargetDist = winch.actualDistance;
+      return;
+    }
+
+    this.world.anchorRegistry.queryNearby(
+      winch.attachWorldX,
+      winch.attachWorldZ,
+      winch.config.cableMaxLength + 8,
+      this.winchNearbyScratch,
+    );
+
+    const aimDirX = winch.activeEnd === 'front' ? _vFwd.x : -_vFwd.x;
+    const aimDirZ = winch.activeEnd === 'front' ? _vFwd.z : -_vFwd.z;
+    if (
+      !this.winchTargetAnchor ||
+      this.winchTargetAnchor.broken ||
+      !this.winchTargetAnchor.available ||
+      Math.hypot(
+        this.winchTargetAnchor.x - winch.attachWorldX,
+        this.winchTargetAnchor.z - winch.attachWorldZ,
+      ) > winch.config.cableMaxLength + 8
+    ) {
+      this.winchTargetAnchor = this.world.anchorRegistry.findBestTarget(
+        winch.attachWorldX,
+        winch.attachWorldY,
+        winch.attachWorldZ,
+        aimDirX,
+        aimDirZ,
+        winch.config.cableMaxLength,
+        this.winchAnchorScratch,
+        (x, z) => this.world.getHeightAt(x, z),
+        0.05,
+      );
+    }
+
+    if (this.winchTargetAnchor) {
+      const a = this.winchTargetAnchor;
+      const dist = Math.hypot(
+        a.x - winch.attachWorldX,
+        a.y - winch.attachWorldY,
+        a.z - winch.attachWorldZ,
+      );
+      const blocked = RecoveryAnchorRegistry.isBlockedByTerrain(
+        winch.attachWorldX,
+        winch.attachWorldY,
+        winch.attachWorldZ,
+        a.x,
+        a.y,
+        a.z,
+        (x, z) => this.world.getHeightAt(x, z),
+      );
+      this.winchTargetDist = dist;
+      this.winchTargetValid = !winch.cableBroken && !a.broken && a.available && dist >= 1.2 && dist <= winch.config.cableMaxLength && !blocked;
+    } else {
+      this.winchTargetValid = false;
+      this.winchTargetDist = 0;
+    }
+  }
+
+  private toggleRecoveryBoard(): void {
+    if (!this.vehicle) return;
+    this.vehicle.getPosition(_vPos);
+    this.vehicle.getForwardVector(_vFwd);
+    const mgr = this.vehicle.recoveryBoards;
+
+    if (mgr.getAvailableCount() === 0) {
+      if (mgr.retrieveNearest(_vPos.x, _vPos.z, 14)) {
+        this.hud.showToast(`Board retrieved (${mgr.getAvailableCount()}/${mgr.maxBoards})`);
+      } else {
+        this.hud.showToast('Drive closer to retrieve boards');
+      }
+      return;
+    }
+
+    // Place in front of the left/right front wheel track so tire rolls straight across
+    const yaw = Math.atan2(-_vFwd.x, -_vFwd.z);
+    const rightX = -_vFwd.z;
+    const rightZ = _vFwd.x;
+    const trackIdx = mgr.getDeployedCount() % 2;
+    const lateral = (trackIdx === 0 ? -1 : 1) * this.vehicle.config.chassisHalfExtents.x * 0.85;
+    const ahead = this.vehicle.config.chassisHalfExtents.z + 0.95;
+    const tx = _vPos.x + _vFwd.x * ahead + rightX * lateral;
+    const tz = _vPos.z + _vFwd.z * ahead + rightZ * lateral;
+    const ty = this.world.getHeightAt(tx, tz);
+    const res = mgr.deployAt(_vPos.x, _vPos.z, tx, ty, tz, yaw);
+    if (res.ok) {
+      this.hud.showToast(`Traction board deployed (${mgr.getAvailableCount()}/${mgr.maxBoards} left)`);
+    } else if (res.reason === 'limit_reached') {
+      this.hud.showToast('Both recovery boards deployed');
+    } else {
+      this.hud.showToast('Too far to deploy recovery board');
+    }
+  }
+
   private fixedUpdate(dt: number): void {
     if (!this.vehicle) return;
 
@@ -783,8 +1020,53 @@ export class Game {
     if (this.state.screen === 'playing') {
       if (this.cameraManager.getMode() === 'free') {
         // Hold parked brake gently so flying the free camera doesn't drive the truck away
+        this.vehicle.winch.stop();
         this.vehicle.applyControls(0, 0.35, 0, true);
       } else {
+        if (this.winchMode) {
+          if (this.input.isWinchAttachPressed()) {
+            this.updateWinchTargeting();
+            if (this.winchTargetAnchor) {
+              this.vehicle.getPosition(_vPos);
+              this.vehicle.getQuaternion(_vQuat);
+              const att = this.vehicle.winch.attach(
+                this.winchTargetAnchor,
+                _vPos.x,
+                _vPos.y,
+                _vPos.z,
+                _vQuat.x,
+                _vQuat.y,
+                _vQuat.z,
+                _vQuat.w,
+                (x, z) => this.world.getHeightAt(x, z),
+              );
+              if (att.ok) {
+                this.audio.playGearShift();
+                this.hud.showToast(`Winch attached (${att.distance.toFixed(1)}m)`);
+              } else {
+                const reasonLabel =
+                  att.reason === 'broken'
+                    ? 'Winch cable is broken'
+                    : att.reason === 'out_of_range'
+                      ? 'Anchor out of range'
+                      : att.reason === 'blocked'
+                        ? 'Cable line blocked by terrain'
+                        : 'Cannot attach here';
+                this.hud.showToast(reasonLabel);
+              }
+            } else {
+              this.hud.showToast('No recovery anchor targeted');
+            }
+          }
+          if (this.input.isWinchDetachPressed() && this.vehicle.winch.attached) {
+            this.vehicle.winch.detach();
+            this.hud.showToast('Winch detached');
+          }
+          this.vehicle.winch.reelCommand = this.input.getWinchReelCommand();
+        } else {
+          this.vehicle.winch.stop();
+        }
+
         const rawInput = this.input.pollVehicleInput();
         const res = this.controller.update(this.vehicle, rawInput, dt, this.state.settings.transmission);
         if (res.recovered) {
@@ -894,6 +1176,25 @@ export class Game {
         this.hud.showToast('Engine flooded — recover & repair in Garage');
       } else if (!this.vehicle.waterState.engineStalled) {
         this.prevEngineStalled = false;
+      }
+
+      // Winch targeting & lightweight catenary/board rendering (optional off on low quality)
+      if (this.state.screen === 'playing') {
+        if (this.winchMode) {
+          this.updateWinchTargeting();
+        }
+        this.world.winchVisuals.setEnabled(this.state.settings.quality !== 'low');
+        this.world.winchVisuals.update(
+          this.vehicle.winch,
+          this.vehicle.recoveryBoards.boards,
+          this.winchMode,
+          this.winchTargetAnchor,
+          this.winchTargetValid,
+          this.winchNearbyScratch,
+          this.elapsedSec,
+        );
+      } else {
+        this.world.winchVisuals.hideAll();
       }
 
       if (this.state.screen === 'title') {
@@ -1038,6 +1339,25 @@ export class Game {
             waterFlowSpeed: this.vehicle.waterState.flowSpeed,
             damageOverall: this.vehicle.damage.getOverallCondition(),
             damageWarnings: this.getDamageWarnings(this.vehicle),
+            winchMode: this.winchMode,
+            winchAttached: this.vehicle.winch.attached,
+            winchStatus: this.vehicle.winch.status,
+            winchEnd: this.vehicle.winch.activeEnd,
+            winchCableLen: this.vehicle.winch.cableLength,
+            winchMaxLen: this.vehicle.winch.config.cableMaxLength,
+            winchTensionN: this.vehicle.winch.tensionN,
+            winchForceN: this.vehicle.winch.appliedForceN,
+            winchMotorTemp: this.vehicle.winch.motorTemp,
+            winchMotorCondition: this.vehicle.winch.motorCondition,
+            winchCableCondition: this.vehicle.winch.cableCondition,
+            winchCableBroken: this.vehicle.winch.cableBroken,
+            winchAnchorLabel: this.vehicle.winch.anchor?.label ?? '',
+            winchAnchorType: this.vehicle.winch.anchor?.type ?? '',
+            winchTargetLabel: this.winchTargetAnchor?.label ?? '',
+            winchTargetDist: this.winchTargetDist,
+            winchTargetValid: this.winchTargetValid,
+            boardsDeployed: this.vehicle.recoveryBoards.getDeployedCount(),
+            boardsAvailable: this.vehicle.recoveryBoards.getAvailableCount(),
             wheels: this.vehicle.getWheelTelemetry(),
           };
           this.hud.update(this.state, 0.04);

@@ -10,6 +10,17 @@ import {
 import { VEHICLE_CONFIGS, VEHICLE_ORDER } from '../vehicles/VehicleConfig';
 
 import type { DamageSnapshot } from '../vehicles/VehicleDamage';
+import { buildWinchConfig } from '../vehicles/WinchSystem';
+
+export interface RecoveryEquipmentSnapshot {
+  maxPullKN: number;
+  cableMaxLenM: number;
+  cableCondition: number;
+  cableBroken: boolean;
+  motorCondition: number;
+  boardsAvailable: number;
+  boardsMax: number;
+}
 
 export interface GarageCallbacks {
   onSelectPreview: (id: VehicleId) => void;
@@ -26,6 +37,7 @@ export class Garage {
   private activeTab: 'specs' | 'condition' | 'customize' | 'compare' = 'specs';
   private customizations!: Record<VehicleId, VehicleCustomization>;
   private damageSnapshots: Partial<Record<VehicleId, DamageSnapshot>> = {};
+  private recoverySnapshots: Partial<Record<VehicleId, RecoveryEquipmentSnapshot>> = {};
   private credits = 0;
   private specContainer: HTMLElement;
   private vehicleList: HTMLElement;
@@ -60,18 +72,25 @@ export class Garage {
     customizations: Record<VehicleId, VehicleCustomization>,
     damageSnapshots: Partial<Record<VehicleId, DamageSnapshot>> = {},
     credits = 0,
+    recoverySnapshots: Partial<Record<VehicleId, RecoveryEquipmentSnapshot>> = {},
   ): void {
     this.selectedId = previewId;
     this.activeVehicleId = activeId;
     this.customizations = customizations;
     this.damageSnapshots = damageSnapshots;
+    this.recoverySnapshots = recoverySnapshots;
     this.credits = credits;
     this.el.style.display = 'flex';
     this.render();
   }
 
-  updateCondition(damageSnapshots: Partial<Record<VehicleId, DamageSnapshot>>, credits: number): void {
+  updateCondition(
+    damageSnapshots: Partial<Record<VehicleId, DamageSnapshot>>,
+    credits: number,
+    recoverySnapshots: Partial<Record<VehicleId, RecoveryEquipmentSnapshot>> = {},
+  ): void {
     this.damageSnapshots = damageSnapshots;
+    this.recoverySnapshots = recoverySnapshots;
     this.credits = credits;
     this.render();
   }
@@ -153,9 +172,20 @@ export class Garage {
       const rearLights = snap ? Math.min(snap.body.taillightLeft, snap.body.taillightRight) : 1;
       const mech = snap?.mechanical ?? { engine: 1, transmission: 1, drivetrain: 1, steering: 1, electrical: 1, steeringBiasRad: 0 };
       const wheels = snap?.wheels ?? c.wheels.map((w) => ({ id: w.id, tireHealth: 1, suspensionHealth: 1, punctured: false, blownOut: false }));
+      const defaultWinch = buildWinchConfig(c);
+      const rec = this.recoverySnapshots[this.selectedId] ?? {
+        maxPullKN: defaultWinch.maxPullForceN / 1000,
+        cableMaxLenM: defaultWinch.cableMaxLength,
+        cableCondition: 1,
+        cableBroken: false,
+        motorCondition: 1,
+        boardsAvailable: 2,
+        boardsMax: 2,
+      };
+      const winchWear = rec.cableBroken ? 0.35 : (1 - rec.cableCondition) * 0.25 + (1 - rec.motorCondition) * 0.2;
       const wear = 1 - overall;
-      const needsRepair = wear > 0.004;
-      const repairCost = needsRepair ? Math.max(25, Math.round((wear * 480) / 5) * 5) : 0;
+      const needsRepair = wear > 0.004 || rec.cableBroken || rec.cableCondition < 0.99 || rec.motorCondition < 0.99;
+      const repairCost = needsRepair ? Math.max(25, Math.round(((wear * 480 + winchWear * 180) / 5)) * 5) : 0;
       const pullDeg = Math.abs((mech.steeringBiasRad * 180) / Math.PI);
       const canPay = this.credits >= repairCost;
 
@@ -184,6 +214,16 @@ export class Garage {
                   return this.renderBar(`${w.id} T${Math.round(w.tireHealth * 100)}/S${Math.round(w.suspensionHealth * 100)}`, worst, tag);
                 })
                 .join('')}
+            </div>
+          </div>
+          <div class="pt-1.5 border-t border-white/8">
+            <div class="flex justify-between text-[10px] text-[#f2f0ec]/50 mb-1.5">
+              <span>Recovery Equipment</span>
+              <span class="font-mono-num text-[#f2f0ec]/75">${rec.maxPullKN.toFixed(1)} kN · ${rec.cableMaxLenM}m · Boards ${rec.boardsAvailable}/${rec.boardsMax}</span>
+            </div>
+            <div class="grid grid-cols-2 gap-x-3 gap-y-2">
+              ${this.renderBar('Winch Cable', rec.cableCondition, rec.cableBroken ? 'BROKEN' : '')}
+              ${this.renderBar('Winch Motor', rec.motorCondition)}
             </div>
           </div>
           <button id="gar-repair" class="sim-btn w-full min-h-[38px] text-xs font-semibold ${

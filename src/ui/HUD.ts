@@ -48,6 +48,7 @@ export class HUD {
   private wheelBarsEl: HTMLElement;
   private perfEl: HTMLElement;
   private damageEl: HTMLElement;
+  private winchEl: HTMLElement;
   private rolloverBanner: HTMLElement;
   private toastEl: HTMLElement;
   private toastTimer = 0;
@@ -76,6 +77,8 @@ export class HUD {
           <div id="hud-perf" class="sim-surface rounded-md px-3 py-2 font-mono-num text-[10px] leading-snug text-[#f2f0ec]/80 w-[210px]" style="display:none"></div>
           <!-- Conditional Vehicle Damage Warning Strip (hidden when undamaged) -->
           <div id="hud-damage" class="sim-surface rounded-md px-3 py-1.5 font-mono-num text-[10px] font-semibold text-[#fca5a5] w-fit" style="display:none"></div>
+          <!-- Contextual Winch & Recovery Board Readout (hidden when inactive) -->
+          <div id="hud-winch" class="sim-surface rounded-md px-3 py-2 font-mono-num text-[10px] leading-snug text-[#f2f0ec]/90 w-[238px]" style="display:none"></div>
         </div>
 
         <div class="flex items-center gap-1.5 flex-wrap justify-end pointer-events-auto">
@@ -177,6 +180,7 @@ export class HUD {
     this.wheelBarsEl = this.el.querySelector('#hud-wheels')!;
     this.perfEl = this.el.querySelector('#hud-perf')!;
     this.damageEl = this.el.querySelector('#hud-damage')!;
+    this.winchEl = this.el.querySelector('#hud-winch')!;
     this.rolloverBanner = this.el.querySelector('#hud-rollover')!;
     this.toastEl = this.el.querySelector('#hud-toast')!;
 
@@ -281,10 +285,70 @@ export class HUD {
       this.damageEl.style.display = 'none';
     }
 
+    // Contextual winch & recovery board readout
+    if (t.winchMode || t.winchAttached || t.boardsDeployed > 0 || t.winchCableBroken) {
+      this.winchEl.style.display = 'block';
+      const statusLabel = t.winchCableBroken
+        ? 'BROKEN'
+        : t.winchStatus === 'overheated'
+          ? 'OVERHEAT'
+          : t.winchStatus === 'anchor_failed'
+            ? 'ANCHOR FAIL'
+            : t.winchStatus === 'retracting'
+              ? 'REEL IN'
+              : t.winchStatus === 'extending'
+                ? 'PAY OUT'
+                : t.winchAttached
+                  ? 'ATTACHED'
+                  : 'WINCH AIM';
+      const statusColor =
+        t.winchCableBroken || t.winchStatus === 'overheated' || t.winchStatus === 'anchor_failed'
+          ? '#f87171'
+          : t.winchAttached
+            ? '#f59e0b'
+            : '#e2e8f0';
+      const targetLine = t.winchAttached
+        ? `${t.winchAnchorLabel || 'Anchor'} (${t.winchEnd.toUpperCase()})`
+        : t.winchTargetLabel
+          ? `${t.winchTargetLabel} · ${t.winchTargetDist.toFixed(0)}m${t.winchTargetValid ? '' : ' (Blocked/Far)'}`
+          : 'No anchor in sight';
+      const heatPct = Math.round(t.winchMotorTemp * 100);
+      this.winchEl.innerHTML = `
+        <div class="flex items-center justify-between mb-1">
+          <span style="color:${statusColor}" class="font-semibold">${statusLabel}</span>
+          <span class="text-[#f2f0ec]/65">Boards ${t.boardsAvailable}/2</span>
+        </div>
+        <div class="text-[#f2f0ec]/80 truncate">${targetLine}</div>
+        ${
+          t.winchAttached
+            ? `<div class="flex justify-between mt-1 text-[#f2f0ec]/75">
+                <span>${t.winchCableLen.toFixed(1)}/${t.winchMaxLen.toFixed(0)}m</span>
+                <span>${(t.winchTensionN / 1000).toFixed(1)} kN</span>
+              </div>
+              <div class="h-1 w-full bg-white/12 rounded overflow-hidden mt-1">
+                <div class="h-full" style="width:${heatPct}%;background:${heatPct > 80 ? '#ef4444' : '#f59e0b'}"></div>
+              </div>`
+            : ''
+        }
+        ${
+          t.winchMode
+            ? `<div class="text-[9px] text-[#f2f0ec]/50 mt-1.5 font-sans">F exit · E hook · W/S reel · Q drop · T F/R · G next · B board</div>`
+            : `<div class="text-[9px] text-[#f2f0ec]/50 mt-1 font-sans">Press F for winch controls · B board</div>`
+        }
+      `;
+    } else {
+      this.winchEl.style.display = 'none';
+    }
+
     // Performance diagnostics overlay
     this.perfEl.style.display = state.settings.showPerfOverlay ? 'block' : 'none';
     if (state.settings.showPerfOverlay) {
       const p = state.perf;
+      const winchDiag = t.winchAttached
+        ? `${t.winchEnd[0].toUpperCase()} ${t.winchCableLen.toFixed(1)}m ${(t.winchTensionN / 1000).toFixed(1)}kN ${t.winchAnchorType} M${Math.round(t.winchMotorCondition * 100)}%`
+        : t.winchCableBroken
+          ? 'BROKEN'
+          : `Idle M${Math.round(t.winchMotorCondition * 100)}%`;
       this.perfEl.innerHTML = `
         <div class="flex justify-between"><span>FPS</span><span>${p.fps}</span></div>
         <div class="flex justify-between"><span>Frame / Phys</span><span>${p.frameMs.toFixed(1)} / ${p.physicsMs.toFixed(2)} ms</span></div>
@@ -295,6 +359,8 @@ export class HUD {
         <div class="flex justify-between"><span>Coll</span><span>${p.deformCollChunks} ch / ${p.deformCollMs.toFixed(2)} ms (#${p.deformCollRebuilds})</span></div>
         <div class="flex justify-between"><span>Belly</span><span>${t.underbodyContact ? `Hit (${Math.round(t.underbodyDragN)} N)` : 'Clear'}</span></div>
         <div class="flex justify-between"><span>Water</span><span>${t.waterDepth > 0.01 ? `${t.waterDepth.toFixed(2)}m ${Math.round(t.waterSubmerged * 100)}% ${Math.round(t.buoyancyForceN)}N` : 'Dry'}${t.engineFlood > 0.05 ? ` F:${Math.round(t.engineFlood * 100)}%` : ''}</span></div>
+        <div class="flex justify-between"><span>Winch</span><span class="truncate max-w-[140px]">${winchDiag}</span></div>
+        <div class="flex justify-between"><span>Boards</span><span>${t.boardsAvailable}/2 avail · ${t.boardsDeployed} out</span></div>
         <div class="flex justify-between"><span>Dmg</span><span>${p.damageImpacts} hits / ${p.damageCalcMs.toFixed(2)} ms</span></div>
         <div class="flex justify-between"><span>Res</span><span>${p.resolution}</span></div>
       `;

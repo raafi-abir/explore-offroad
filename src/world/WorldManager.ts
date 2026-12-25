@@ -11,6 +11,8 @@ import { TerrainCollisionManager } from './TerrainCollisionManager';
 import { VegetationManager } from './VegetationManager';
 import { WaterSystem } from './WaterSystem';
 import { WaterVolume } from '../physics/WaterVolume';
+import { createStaticAnchor, RecoveryAnchorRegistry } from '../vehicles/RecoveryAnchors';
+import { WinchVisuals } from './WinchVisuals';
 import { ENVIRONMENTS } from './EnvironmentManager';
 import { Materials } from '../rendering/Materials';
 import type { PhysicsWorld } from '../physics/PhysicsWorld';
@@ -28,6 +30,8 @@ export class WorldManager {
   public readonly deformationRenderer: TerrainDeformationRenderer;
   public readonly terrainCollision: TerrainCollisionManager;
   public readonly waterVolume = new WaterVolume();
+  public readonly anchorRegistry = new RecoveryAnchorRegistry();
+  public readonly winchVisuals = new WinchVisuals();
   private builtTerrain: BuiltTerrain | null = null;
   private vegetation = new VegetationManager();
   private water: WaterSystem;
@@ -91,13 +95,15 @@ export class WorldManager {
     this.water.setLevel(this.generator.waterLevel, info.hasWater);
     this.sceneManager.worldGroup.add(this.water.mesh);
 
-    // Instanced vegetation & natural rock colliders
-    this.vegetation.populate(this.generator, this.physics, vegetationScale);
+    // Reset & populate recovery anchor registry with large trees/boulders and recovery posts
+    this.anchorRegistry.clear();
+    this.vegetation.populate(this.generator, this.physics, vegetationScale, this.anchorRegistry);
     this.sceneManager.worldGroup.add(this.vegetation.group);
 
-    // Add natural trailhead camp props & proving ramp so Phase 1 suspension tests feel authentic
+    // Add natural trailhead camp props, proving ramp, and reinforced steel recovery posts
     this.buildTrailheadProps();
     this.sceneManager.worldGroup.add(this.propsGroup);
+    this.sceneManager.fxGroup.add(this.winchVisuals.group);
   }
 
   private buildTrailheadProps(): void {
@@ -166,6 +172,47 @@ export class WorldManager {
         this.propsGroup.add(band);
       }
     }
+
+    // Reinforced steel recovery winch posts near mud hollows, river fords & switchbacks
+    const steelMat = new THREE.MeshStandardMaterial({ color: 0x2c3036, roughness: 0.45, metalness: 0.72 });
+    const collarMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.42, metalness: 0.2 });
+    const recoveryPosts: Array<[number, number]> = this.currentEnv === 'wilderness'
+      ? [
+          [-70, -10],
+          [-56, -26],
+          [52, -12],
+          [0, -18],
+          [0, -50],
+          [-16, 18],
+        ]
+      : [
+          [28, 88],
+          [36, 48],
+          [-38, 6],
+          [18, -38],
+          [-22, -82],
+        ];
+    for (let i = 0; i < recoveryPosts.length; i++) {
+      const [px, pz] = recoveryPosts[i];
+      const py = this.generator.getHeightAt(px, pz);
+      const bollard = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.17, 1.35, 10), steelMat);
+      bollard.position.set(px, py + 0.62, pz);
+      bollard.castShadow = true;
+      bollard.receiveShadow = true;
+      this.propsGroup.add(bollard);
+
+      const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.165, 0.165, 0.22, 10), collarMat);
+      collar.position.set(px, py + 1.05, pz);
+      this.propsGroup.add(collar);
+
+      const eyeHook = new THREE.Mesh(new THREE.TorusGeometry(0.14, 0.032, 8, 14), steelMat);
+      eyeHook.position.set(px, py + 1.24, pz);
+      eyeHook.rotation.x = Math.PI / 2;
+      this.propsGroup.add(eyeHook);
+
+      this.physics.addStaticCylinder(px, py + 0.62, pz, 0.67, 0.16, 0, 0, 0, 1, 'metal');
+      this.anchorRegistry.addAnchor(createStaticAnchor(`post_${i}`, 'post', px, py + 1.05, pz, 1));
+    }
   }
 
   getHeightAt(x: number, z: number): number {
@@ -216,6 +263,9 @@ export class WorldManager {
   }
 
   unload(): void {
+    this.anchorRegistry.clear();
+    this.winchVisuals.hideAll();
+    this.sceneManager.fxGroup.remove(this.winchVisuals.group);
     this.terrainCollision.clear();
     this.physics.clearWorldColliders();
     this.vegetation.clear();
@@ -247,6 +297,7 @@ export class WorldManager {
 
   dispose(): void {
     this.unload();
+    this.winchVisuals.dispose();
     this.deformationRenderer.dispose();
     this.water.dispose();
   }

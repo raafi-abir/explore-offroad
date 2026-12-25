@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { TerrainGenerator } from './TerrainGenerator';
 import type { PhysicsWorld } from '../physics/PhysicsWorld';
+import { createStaticAnchor, type RecoveryAnchorRegistry } from '../vehicles/RecoveryAnchors';
 
 function seededRand(seed: number): () => number {
   let s = seed >>> 0;
@@ -27,6 +28,7 @@ export class VegetationManager {
     generator: TerrainGenerator,
     physics: PhysicsWorld,
     densityScale: number,
+    anchorRegistry?: RecoveryAnchorRegistry,
   ): void {
     this.clear();
     const isWilderness = generator.environmentId === 'wilderness';
@@ -81,6 +83,11 @@ export class VegetationManager {
 
       if (pineMatrices.length % 3 === 0 && Math.hypot(x, z) < 145) {
         physics.addStaticCylinder(x, sample.height + 1.5, z, 1.8, 0.36 * s, 0, 0, 0, 1, 'wood');
+      }
+      if (anchorRegistry && s >= 1.05 && pineMatrices.length % 4 === 0 && Math.hypot(x, z) < 155) {
+        anchorRegistry.addAnchor(
+          createStaticAnchor(`tree_${pineMatrices.length}`, 'tree', x, sample.height + 0.95, z, s),
+        );
       }
     }
 
@@ -238,6 +245,11 @@ export class VegetationManager {
 
       if (s > 0.9 && Math.hypot(x, z) < 150) {
         physics.addStaticSphere(x, sample.height + s * 0.2, z, s * 0.72, 'rock');
+      }
+      if (anchorRegistry && s >= 1.15 && Math.hypot(x, z) < 155) {
+        anchorRegistry.addAnchor(
+          createStaticAnchor(`rock_${rockMatrices.length}`, 'rock', x, sample.height + s * 0.42, z, s),
+        );
       }
     }
     if (rockMatrices.length > 0) {

@@ -50,6 +50,25 @@ export interface VehicleTelemetry {
   waterFlowSpeed: number;
   damageOverall: number; // 0..1
   damageWarnings: string[];
+  winchMode: boolean;
+  winchAttached: boolean;
+  winchStatus: string;
+  winchEnd: 'front' | 'rear';
+  winchCableLen: number;
+  winchMaxLen: number;
+  winchTensionN: number;
+  winchForceN: number;
+  winchMotorTemp: number;
+  winchMotorCondition: number;
+  winchCableCondition: number;
+  winchCableBroken: boolean;
+  winchAnchorLabel: string;
+  winchAnchorType: string;
+  winchTargetLabel: string;
+  winchTargetDist: number;
+  winchTargetValid: boolean;
+  boardsDeployed: number;
+  boardsAvailable: number;
   wheels: WheelTelemetry[];
 }
 
@@ -160,6 +179,25 @@ export function createInitialGameState(): GameState {
       waterFlowSpeed: 0,
       damageOverall: 1,
       damageWarnings: [],
+      winchMode: false,
+      winchAttached: false,
+      winchStatus: 'idle',
+      winchEnd: 'front',
+      winchCableLen: 0,
+      winchMaxLen: 26,
+      winchTensionN: 0,
+      winchForceN: 0,
+      winchMotorTemp: 0,
+      winchMotorCondition: 1,
+      winchCableCondition: 1,
+      winchCableBroken: false,
+      winchAnchorLabel: '',
+      winchAnchorType: '',
+      winchTargetLabel: '',
+      winchTargetDist: 0,
+      winchTargetValid: false,
+      boardsDeployed: 0,
+      boardsAvailable: 2,
       wheels: [],
     },
     mission: {

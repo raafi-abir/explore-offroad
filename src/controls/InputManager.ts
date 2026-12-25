@@ -31,6 +31,11 @@ export class InputManager {
   public onHeadlightToggle?: () => void;
   public onWeatherCycle?: () => void;
   public onPerfToggle?: () => void;
+  public onWinchToggle?: () => void;
+  public onBoardToggle?: () => void;
+  public onWinchEndToggle?: () => void;
+  public onWinchCycleAnchor?: () => void;
+  public winchModeActive = false;
 
   constructor() {
     this.onKeyDownBound = (e) => this.handleKeyDown(e);
@@ -94,6 +99,10 @@ export class InputManager {
       if (code === 'KeyM') this.onMuteToggle?.();
       if (code === 'KeyH') this.onHeadlightToggle?.();
       if (code === 'KeyV') this.onWeatherCycle?.();
+      if (code === 'KeyF') this.onWinchToggle?.();
+      if (code === 'KeyB') this.onBoardToggle?.();
+      if (code === 'KeyT' && this.winchModeActive) this.onWinchEndToggle?.();
+      if (code === 'KeyG' && this.winchModeActive) this.onWinchCycleAnchor?.();
       if (code === 'F3') {
         e.preventDefault();
         this.onPerfToggle?.();
@@ -135,9 +144,27 @@ export class InputManager {
     return false;
   }
 
+  isWinchAttachPressed(): boolean {
+    return this.winchModeActive && this.consumeJustPressed('KeyE');
+  }
+
+  isWinchDetachPressed(): boolean {
+    return this.winchModeActive && this.consumeJustPressed('KeyQ');
+  }
+
+  getWinchReelCommand(): number {
+    if (!this.winchModeActive) return 0;
+    const retract = this.held.has('KeyW') || this.held.has('ArrowUp');
+    const extend = this.held.has('KeyS') || this.held.has('ArrowDown');
+    if (retract && !extend) return -1;
+    if (extend && !retract) return 1;
+    return 0;
+  }
+
   pollVehicleInput(): VehicleInput {
-    const forward = this.held.has('KeyW') || this.held.has('ArrowUp');
-    const backward = this.held.has('KeyS') || this.held.has('ArrowDown');
+    const inWinch = this.winchModeActive;
+    const forward = !inWinch && (this.held.has('KeyW') || this.held.has('ArrowUp'));
+    const backward = !inWinch && (this.held.has('KeyS') || this.held.has('ArrowDown'));
     const left = this.held.has('KeyA') || this.held.has('ArrowLeft');
     const right = this.held.has('KeyD') || this.held.has('ArrowRight');
 
@@ -148,12 +175,12 @@ export class InputManager {
 
     const sL = this.consumeJustPressed('ShiftLeft');
     const sR = this.consumeJustPressed('ShiftRight');
-    const eKey = this.consumeJustPressed('KeyE');
+    const eKey = !inWinch && this.consumeJustPressed('KeyE');
     this.vehicleInput.shiftUpPressed = sL || sR || eKey;
 
     const cL = this.consumeJustPressed('ControlLeft');
     const cR = this.consumeJustPressed('ControlRight');
-    const qKey = this.consumeJustPressed('KeyQ');
+    const qKey = !inWinch && this.consumeJustPressed('KeyQ');
     this.vehicleInput.shiftDownPressed = cL || cR || qKey;
     this.vehicleInput.diffLockTogglePressed = this.consumeJustPressed('KeyL');
     this.vehicleInput.recoverPressed = this.consumeJustPressed('KeyR');
